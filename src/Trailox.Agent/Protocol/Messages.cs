@@ -96,6 +96,10 @@ public static class ProtocolInfo
         public const string PgStatSnapshot = "pg_stat_snapshot";
         public const string CatalogStatementText = "catalog_statement_text";
 
+        // PostgreSQL on Azure (agent 1.24, opt-in with options.entra_group_members: graph): the members of the Microsoft
+        // Entra groups the server maps, from Microsoft Graph, daily.
+        public const string CatalogEntraGroupMembers = "catalog_entra_group_members";
+
         // Oracle (agent 1.16): one record of the unified audit trail per row, read once a poll; sign-ins and statements
         // both come from it.
         public const string OraAudit = "ora_audit";
@@ -188,6 +192,12 @@ public sealed class PostgresCaps
 
     /// <summary>Whether pg_stat_statements is created in the database the agent signs in to.</summary>
     public bool StatStatements { get; set; }
+
+    /// <summary>
+    /// options.entra_group_members is graph (agent 1.24): the agent reads catalog_entra_group_members, the members of the
+    /// server's Microsoft Entra groups, from Microsoft Graph.
+    /// </summary>
+    public bool EntraGroupMembers { get; set; }
 
     /// <summary>The servers whose logs the agent reads: the primary first, then its replicas.</summary>
     public List<PostgresInstance> Instances { get; set; } = new();

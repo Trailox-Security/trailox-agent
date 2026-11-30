@@ -788,6 +788,22 @@ connection asks for a new token and signs in once more; any other refusal stops 
 rejected password does, and the probe's error names the SQL that maps the role to the token's object id
 (`pgaadauth_create_principal_with_oid`). A token that cannot be had fails the probe or the task, without a sign-in.
 
+**Microsoft Entra group members** (from 1.24.0, `options.entra_group_members: graph`; `off`, the default, reads
+none): only with `log_source` `azure_files` or `azure_log_analytics`, as the same Azure identity, with an application
+token for `https://graph.microsoft.com/.default`. Needs the Microsoft Graph application permission
+`GroupMember.Read.All` (or `Group.Read.All`, `Directory.Read.All`); `User.ReadBasic.All` (or `User.Read.All`,
+`Directory.Read.All`) adds users' names and UPNs. Both reach the whole tenant and need an administrator's consent.
+
+| call | when |
+|---|---|
+| `GET https://graph.microsoft.com/v1.0/groups/{object id}/transitiveMembers?$select=id,displayName,userPrincipalName&$top=999`, then each `@odata.nextLink` on `graph.microsoft.com` (any other host is refused) | `catalog_entra_group_members`, once per group role of the server, at most 1,000 |
+| the same with `$top=1`, one page | the probe, on the first group role |
+
+The groups are the server's roles whose Azure label says `type=group`, read as `catalog_users` reads it. A 429, 503
+or 504 is sent again after its `Retry-After` (at most 60 s; else 10, 20, 30 s), 3 times. Calls are paced to 2 a
+second. The probe waits on Graph for 60 s at most. A permission newly granted reaches the identity only with its next
+token (a managed identity's can be kept for up to 24 hours), so the probe may warn until then.
+
 **Where the log comes from** (`options.log_source`):
 - `rds_api`, Amazon RDS and Aurora: as the agent's own AWS identity, from the AWS SDK's default chain, in
   `options.rds_region`. Only stderr files (`postgresql.log.YYYY-MM-DD[-HH[MM]]`) are read.
@@ -967,6 +983,7 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 | `catalog_grants` | a privilege on a table, a schema or the database, per database | `object_kind`, `schema_name`, `object_name`, `grantee`, `privilege_type`, `snapshot_date`, `database` |
 | `catalog_settings` | a logging setting, per instance; from 1.24.0 also `pgaadauth.enable_group_sync` | `name`, `setting`, `instance`, `snapshot_date` |
 | `catalog_statement_text` | a statement's text, per instance; none with `storeRawQueryText: false` | `queryid`, `query`, `instance`, `snapshot_date` |
+| `catalog_entra_group_members` | from 1.24.0, with `options.entra_group_members: graph`: a member of one of the server's Microsoft Entra groups, and one status row per group | `group_role`, `group_object_id`, `member_object_id`, `member_type`, `member_display_name`, `member_upn`, `snapshot_date` |
 
 - `pg_log`: `application_name` is null for stderr, which carries it only on the connection line; `command` is the
   first keyword of a DDL statement and, for `CREATE`, `ALTER` and `DROP`, the kind of object; `message` and `detail`
@@ -1026,6 +1043,23 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   `pg_shseclabel` cannot be read (SELECT revoked from PUBLIC) ships every role with the empty values. `catalog_settings`
   ships `pgaadauth.enable_group_sync` by that name only: Azure's other `pgaadauth.` settings hold the tenant id and
   Azure's endpoints.
+- `catalog_entra_group_members` (from 1.24.0): every column is a string, `''` where Microsoft Graph gives none or
+  null. `group_role` is the group's role, `group_object_id` its `entra_object_id`. Members are transitive, as Graph
+  gives them: a nested group is a row of its own (`member_type` `group`) and its members are rows of the top group.
+  `member_type` is `user`, `servicePrincipal` (also a managed identity), `group`, `device`, `orgContact` or `other`;
+  object ids are in lower case; with `GroupMember.Read.All` alone a user's `member_display_name` and `member_upn` are
+  `''`. After each group's members comes its status row, with `member_object_id`, `member_display_name` and
+  `member_upn` `''` and `member_type`: `read` (every member read; alone, the group has none), `truncated` (past 50,000
+  members; the first 50,000 are shipped), `not_found` (Graph knows no group of that object id, or the role's label
+  gives none; then `group_object_id` is `''`), `denied` (Graph answered 403: hidden membership needs
+  `Member.Read.Hidden`) or `failed` (that group's read failed: a 504 after its retries, another error than
+  throttling, no answer in time, an answer that is no page, or a next link off `graph.microsoft.com` or seen before;
+  none of its members are shipped). Past 1,000 group roles the stream ends with one row of `member_type` `truncated`
+  and no group. A token whose `roles` hold no permission that reads members fails the task as `not configured:`
+  before any row (a token whose claims cannot be read does not: Graph's answers then say); so does the stream without
+  `entra_group_members: graph`. No token, a 401, or a 429 or 503 still answered after its retries fails the task.
+  Names of members other than users and groups (service principals, devices) were not measured with these
+  permissions: they may come as `''`.
 - Times: a time PostgreSQL stores as `infinity` or `-infinity` (`rolvaliduntil` of a role whose password never
   expires), or outside the years 1900 to 2299, is sent as null.
 
@@ -1037,10 +1071,13 @@ function, no reset of `pg_stat_statements`, and its text only in `catalog_statem
 **The probe** reports `caps.postgres` in the check-in: `platform` (`rds`, `aurora`, `self_managed`, and from 1.21.0
 `azure` for Azure Database for PostgreSQL flexible server, where the server defines Azure's own setting
 `azure.extensions`), `logSource` (`rds_api`, `file`, from 1.22.0 `azure_files` and `azure_log_analytics`),
-`logFormat`, `serverVersionNum`, `statStatements`, `instances` (`id`, `role`, `oldestLogMicros`, `logFileMinutes`)
+`logFormat`, `serverVersionNum`, `statStatements`, from 1.24.0 `entraGroupMembers` (`options.entra_group_members` is
+`graph`: the agent reads `catalog_entra_group_members`), `instances` (`id`, `role`, `oldestLogMicros`, `logFileMinutes`)
 and `checks` (`name`, `status` `ok`/`warn`/`fail`, `message`): from 1.23.0 `entra_sign_in` (with
 `azure_sign_in: entra`: `ok`, naming the identity the token was issued to and the host whose certificate was
-verified; a sign-in that fails fails the probe instead), `role`, `logging`, `lc_messages`, `log_timezone`,
+verified; a sign-in that fails fails the probe instead), from 1.24.0 `entra_group_members` (with
+`entra_group_members: graph`: `ok`, or a warning naming the Microsoft Graph permission the token lacks, Graph's 403 on
+the first group, or why no token could be had), `role`, `logging`, `lc_messages`, `log_timezone`,
 `logging_collector` (self-managed, not on Azure; from 1.22.0 only when no log file is found), `pg_stat_statements`
 (a warning before extension 1.8, and from 1.21.0 when `pg_stat_statements.track` is `none`), `log_error_verbosity`
 (where pgaudit is loaded, and from 1.24.0 on Azure where `log_line_prefix` writes `%u`: a warning at `terse`), `instances` (each replica signed in to once), `replicas`,
