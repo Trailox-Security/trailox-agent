@@ -76,12 +76,19 @@ public static class PgProbeChecks
             : Fail("log_timezone", $"the log's times are in {zone}: set log_timezone = 'UTC'");
 
         // A pgaudit line carries no CONTEXT, and a function's RAISE LOG 'AUDIT: ...' does; terse writes no CONTEXT at all.
-        if (Loads(s, "pgaudit"))
+        // So does Azure's Microsoft Entra line where the prefix names the user: no session then says it came before the
+        // sign-in (PgEntraLine).
+        var pgaudit = Loads(s, "pgaudit");
+        var entra = platform == PgPlatform.Azure && s.TryGetValue("log_line_prefix", out var prefix) && PgLineFormat.Of(prefix).HasUser;
+        if (pgaudit || entra)
         {
+            var whose = pgaudit && entra ? "pgaudit's own or Azure's Microsoft Entra sign-in line"
+                : pgaudit ? "pgaudit's own" : "Azure's Microsoft Entra sign-in line";
             yield return string.Equals(s.GetValueOrDefault("log_error_verbosity", ""), "terse", StringComparison.OrdinalIgnoreCase)
-                ? Warn("log_error_verbosity", "log_error_verbosity is terse, so a line written by a function's RAISE LOG cannot be told "
-                    + "from pgaudit's own: set log_error_verbosity = 'default'")
-                : Ok("log_error_verbosity", "pgaudit's lines can be told from lines that functions write");
+                ? Warn("log_error_verbosity", $"log_error_verbosity is terse, so a line written by a function's RAISE LOG cannot be told "
+                    + $"from {whose}: set log_error_verbosity = 'default'")
+                : Ok("log_error_verbosity", pgaudit && !entra ? "pgaudit's lines can be told from lines that functions write"
+                    : $"lines that functions write can be told from {whose}");
         }
     }
 

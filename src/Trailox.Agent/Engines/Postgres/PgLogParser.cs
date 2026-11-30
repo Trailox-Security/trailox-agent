@@ -118,6 +118,7 @@ public sealed class PrefixLogParser : PgLogParser
             BackendType = f.BackendType,
             Message = f.Text,
             Format = PgLogFormat.Stderr,
+            AzureLog = _azureFile,
         };
         if (f.Remote is { } remote)
         {

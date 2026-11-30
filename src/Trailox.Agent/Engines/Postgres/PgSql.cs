@@ -22,13 +22,17 @@ public static class PgSql
         """;
 
     /// <summary>The settings the probe checks and <c>catalog_settings</c> ships. A setting this server does not have is not a row.</summary>
+    /// <remarks>
+    /// 🔴 <c>pgaadauth.enable_group_sync</c> BY ITS NAME, NEVER <c>pgaadauth.%</c>. Azure's Microsoft Entra extension also
+    ///    has settings that hold the server's tenant id and Azure's own endpoints.
+    /// </remarks>
     public const string Settings = """
         SELECT name, setting FROM pg_settings
         WHERE name IN ('log_connections', 'log_disconnections', 'log_statement', 'log_line_prefix', 'log_destination',
                        'logging_collector', 'log_directory', 'log_filename', 'log_rotation_age', 'log_rotation_size',
                        'log_file_mode', 'log_timezone', 'log_error_verbosity', 'lc_messages', 'shared_preload_libraries', 'ssl',
                        'password_encryption', 'pg_stat_statements.max', 'pg_stat_statements.track',
-                       'server_version_num', 'rds.log_retention_period', 'rds.force_ssl')
+                       'server_version_num', 'rds.log_retention_period', 'rds.force_ssl', 'pgaadauth.enable_group_sync')
            OR name LIKE 'pgaudit.%'
         ORDER BY name
         """;
@@ -197,19 +201,77 @@ public static class PgSql
 
     public const int ColumnPageTables = 1000;
 
-    /// <summary>
-    /// Roles, and the roles each one is a member of, less the platform's own ($1, <see cref="PgPlatform.Users"/>: Azure's
-    /// <c>azuresu</c>). Roles belong to the server, not to a database. From 16 a membership can be granted once per
-    /// grantor, so the names are distinct.
-    /// </summary>
-    public const string Users = """
-        SELECT r.rolname AS role_name, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, r.rolreplication,
+    private const string RoleColumns = """
+        r.rolname AS role_name, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, r.rolreplication,
                r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil,
                coalesce((SELECT string_agg(DISTINCT b.rolname, ',' ORDER BY b.rolname)
                          FROM pg_auth_members m JOIN pg_roles b ON b.oid = m.roleid WHERE m.member = r.oid), '') AS member_of
+        """;
+
+    /// <summary>
+    /// Roles, and the roles each one is a member of, less the platform's own ($1, <see cref="PgPlatform.Users"/>: Azure's
+    /// <c>azuresu</c>). Roles belong to the server, not to a database. From 16 a membership can be granted once per
+    /// grantor, so the names are distinct. Each role also carries what Azure's Microsoft Entra label says of it
+    /// (<see cref="EntraLabel"/>); a role with no such label, as on every other server, gets <c>''</c> and false.
+    /// </summary>
+    public const string Users = $$"""
+        SELECT {{RoleColumns}},
+               CASE WHEN e.tokens IS NULL THEN ''
+                    WHEN 'type=user' = ANY(e.tokens) THEN 'user'
+                    WHEN 'type=service' = ANY(e.tokens) THEN 'service'
+                    WHEN 'type=group' = ANY(e.tokens) THEN 'group'
+                    ELSE 'unknown' END AS entra_type,
+               coalesce((SELECT lower(substr(t, 5)) FROM unnest(e.tokens) t
+                         WHERE t ~ '^oid=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' LIMIT 1), '') AS entra_object_id,
+               coalesce('admin' = ANY(e.tokens), false) AS entra_admin,
+               coalesce('mfa' = ANY(e.tokens), false) AS entra_mfa,
+               coalesce('extensionmanaged' = ANY(e.tokens), false) AS entra_synced
+        FROM pg_roles r
+        {{EntraLabel}}
+        WHERE r.rolname <> ALL($1::text[])
+        ORDER BY r.rolname
+        """;
+
+    /// <summary>
+    /// <see cref="Users"/> on a server that keeps <c>pg_shseclabel</c> from its roles (SELECT revoked from PUBLIC): the same
+    /// rows and columns, with no Microsoft Entra label read.
+    /// </summary>
+    public const string UsersWithoutLabels = $"""
+        SELECT {RoleColumns},
+               '' AS entra_type, '' AS entra_object_id, false AS entra_admin, false AS entra_mfa, false AS entra_synced
         FROM pg_roles r
         WHERE r.rolname <> ALL($1::text[])
         ORDER BY r.rolname
+        """;
+
+    /// <summary>
+    /// The Microsoft Entra label Azure keeps on a role (extension <c>pgaadauth</c>), as its parts: provider
+    /// <c>pgaadauth-int</c>, else <c>pgaadauth</c> where the role has none of the first, e.g.
+    /// <c>type=user,oid=...,tenant_id=...,admin</c>. Null for a role with no label.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>🔴 BY THE ROLE'S OID, NEVER BY ITS NAME. <c>pg_seclabels.objname</c> is the name quoted as an identifier
+    ///   (a name such as <c>user@domain</c> in double quotes), so the label is matched on <c>objoid</c> and on the class
+    ///   of roles, <c>pg_authid</c>: <c>pg_shseclabel</c> also holds the labels of databases and tablespaces.</item>
+    /// <item>🔴 ONLY THE TYPE, THE OBJECT ID AND THREE FLAGS LEAVE THE SERVER. The label also holds the tenant id, which
+    ///   is never selected; the object id is shipped only when it is a GUID.</item>
+    /// <item><c>pgaadauth-int</c> holds the type, the object id and the flags of every Entra role (it is what Azure's own
+    ///   <c>pgaadauth_list_principals</c> reads); <c>pgaadauth</c> may not (a group mapped by its name has <c>aadauth</c>
+    ///   alone there), so it is read only for a role the first does not label.</item>
+    /// <item><c>pg_shseclabel</c> is readable by every role on PostgreSQL, so no grant is needed. A server with no
+    ///   pgaadauth has no such label, and every role reads as not Entra.</item>
+    /// </list>
+    /// </remarks>
+    private const string EntraLabel = """
+        LEFT JOIN LATERAL (
+            SELECT ARRAY(SELECT btrim(t) FROM unnest(string_to_array(l.label, ',')) t) AS tokens
+            FROM pg_catalog.pg_shseclabel l
+            WHERE l.objoid = r.oid AND l.classoid = 'pg_catalog.pg_authid'::regclass
+              AND l.provider IN ('pgaadauth-int', 'pgaadauth')
+            ORDER BY l.provider = 'pgaadauth-int' DESC
+            LIMIT 1
+        ) e ON true
         """;
 
     // aclexplode's grantee 0 is PUBLIC, which regrole would print as '-'.

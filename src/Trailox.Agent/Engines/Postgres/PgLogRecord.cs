@@ -17,6 +17,12 @@ public enum PgRecordKind
     ConnectionReceived,
     ConnectionAuthenticated,
     ConnectionAuthorized,
+
+    /// <summary>
+    /// Azure's own sign-in line for a Microsoft Entra token (<see cref="PgEntraLine"/>), before PostgreSQL's
+    /// <c>connection authenticated:</c>: it names the person or service principal behind the token.
+    /// </summary>
+    EntraAuthorized,
     Disconnection,
     /// <summary>A FATAL or PANIC record: failed sign-ins and refused connections, with their DETAIL.</summary>
     Fatal,
@@ -99,7 +105,10 @@ public sealed class PgLogRecord
     /// <summary>A connection line a client wrote inside its own name (<see cref="PgLineFormat.Forged"/>): counted, never read.</summary>
     public bool Forged { get; set; }
 
-    public PgRecordKind Kind => PgRecordKinds.Of(Level, Message);
+    /// <summary>Read from a log Azure keeps (its server log download, or Log Analytics), where Azure writes lines of its own.</summary>
+    public bool AzureLog { get; set; }
+
+    public PgRecordKind Kind => PgRecordKinds.Of(Level, Message, AzureLog);
 }
 
 public static class PgRecordKinds
@@ -111,7 +120,11 @@ public static class PgRecordKinds
     /// <summary>
     /// The kind of a record. English text only: a server that writes another language reads as <see cref="PgRecordKind.Other"/>.
     /// </summary>
-    public static PgRecordKind Of(string level, string message)
+    /// <param name="azureLog">
+    /// The record was read from a log Azure keeps: only there is <see cref="PgRecordKind.EntraAuthorized"/> Azure's. Anywhere
+    /// else the same text is someone's own, and reads as <see cref="PgRecordKind.Other"/>.
+    /// </param>
+    public static PgRecordKind Of(string level, string message, bool azureLog = false)
     {
         if (level is "FATAL" or "PANIC")
         {
@@ -138,6 +151,10 @@ public static class PgRecordKinds
         {
             return PgRecordKind.Disconnection;
         }
+        if (azureLog && message.StartsWith(PgEntraLine.Start, StringComparison.Ordinal))
+        {
+            return PgRecordKind.EntraAuthorized;
+        }
         if (message.StartsWith("statement: ", StringComparison.Ordinal))
         {
             return PgRecordKind.Statement;
@@ -156,7 +173,8 @@ public static class PgRecordKinds
     /// <summary>The kinds the agent ships at the Logs only level: sign-ins, failures and DDL. The rest is counted.</summary>
     public static bool Shipped(PgRecordKind kind) =>
         kind is PgRecordKind.ConnectionReceived or PgRecordKind.ConnectionAuthenticated or PgRecordKind.ConnectionAuthorized
-            or PgRecordKind.Disconnection or PgRecordKind.Fatal or PgRecordKind.Statement or PgRecordKind.Execute;
+            or PgRecordKind.EntraAuthorized or PgRecordKind.Disconnection or PgRecordKind.Fatal or PgRecordKind.Statement
+            or PgRecordKind.Execute;
 
     /// <summary>The statement text of a <c>statement:</c> or <c>execute ...:</c> record, without its prefix.</summary>
     public static string StatementText(string message)
