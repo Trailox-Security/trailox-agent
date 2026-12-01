@@ -142,6 +142,18 @@ public sealed class PgWindowReader
             _outOfWindow++;
             return;
         }
+        var kind = r.Kind;
+        if (kind == PgRecordKind.EntraAuthorized && !r.Forged)
+        {
+            var verdict = PgEntraLine.Of(r);
+            if (verdict == PgEntraLine.Verdict.Unverified)
+            {
+                // Its session's start was not read, or it names no role: it cannot be told from someone's own copy.
+                _counted["entra_unverified"] = _counted.GetValueOrDefault("entra_unverified") + 1;
+                return;
+            }
+            r.Forged = verdict == PgEntraLine.Verdict.Forged;
+        }
         if (r.Forged)
         {
             _unreadable++;
@@ -158,7 +170,6 @@ public sealed class PgWindowReader
             }
             _counted["no_user"] = _counted.GetValueOrDefault("no_user") + 1;
         }
-        var kind = r.Kind;
         _audit.Advance(r.TsMicros);
         if (kind == PgRecordKind.Audit)
         {

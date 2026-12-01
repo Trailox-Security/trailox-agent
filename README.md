@@ -386,10 +386,12 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     on each server;
   - daily: tables (sizes from the planner's `relpages`, never a size function), columns (1,000 tables per
     statement), roles and their memberships, grants, the logging settings of each server, and the statement
-    texts of `pg_stat_statements`.
+    texts of `pg_stat_statements`. From 1.24.0 each role also carries what Azure's Microsoft Entra label says of it
+    (below).
 - **What leaves your network:** connection lines (user, database, client address and port, application),
   failed sign-ins with the server's detail (the `pg_hba.conf` line that matched, or that the role does not
-  exist), DDL statements, and per window one row that counts the other lines it read. Passwords in any text
+  exist), on Azure (from 1.24.0) Azure's own line for a Microsoft Entra sign-in, DDL statements, and per window one
+  row that counts the other lines it read. Passwords in any text
   (`PASSWORD '...'`, password verifiers, connection strings) are replaced by `<redacted>` before anything is
   sent. Never application error text or a statement's parameters. Each statement also ships its shape (from
   1.19.0): its text with every string and number replaced by `?` and comments removed. With
@@ -484,10 +486,27 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   SCRAM password instead, and the agent sends nothing. A refused token stops the agent signing in, as a rejected
   password does, and the probe's error names the SQL with the object id the token carries; a token kept from before
   that is refused (it may have expired by the server's clock) is first replaced once.
+- **Microsoft Entra roles and sign-ins on Azure** (from 1.24.0), with no grant and no Microsoft Graph permission:
+  - each role of `catalog_users` carries its Microsoft Entra type (`user`, `service` for a service principal or managed
+    identity, `group`), its object id, and whether it is the server's Entra admin, asks for MFA, or was made by group
+    sync. They come from the label Azure keeps on each Entra role (`pg_catalog.pg_shseclabel`, which every role may
+    read), matched on the role's oid. The label's tenant id is never read out of it. A role with no such label, and every
+    role on any other server, has none of them;
+  - `catalog_settings` also ships `pgaadauth.enable_group_sync` (by that name only: Azure's other `pgaadauth.`
+    settings hold the tenant id and Azure's endpoints). With group sync on, Azure makes a role for each member of a
+    mapped Entra group, and those roles' memberships are in `catalog_users`;
+  - the server log's `Microsoft Entra ID connection authorized: ...` line, which Azure writes before PostgreSQL's own
+    sign-in lines, ships whole, with the role signed in to as its user. It names whose token it was: under an Entra
+    group's role, the member (`UPN`, `token_oid`) that PostgreSQL's own lines do not name. 🔒 Any signed-in user can
+    write the same text (`RAISE LOG`), so the agent ships it only from Azure's log, where it comes within its session's
+    sign-in (before the sign-in lines, within a minute of the session's start) and from no function; any other copy
+    counts as forged, and one whose session's start is not in the log as `entra_unverified`. With a `log_line_prefix`
+    that writes `%u`, no session is followed: the line ships when it names that user, and the probe warns about
+    `log_error_verbosity = terse`, which leaves a function's copy without the CONTEXT that tells it apart.
 - **The probe's checks:** `entra_sign_in` (with `azure_sign_in: entra`: the identity the token was issued to), `role`,
   `logging`, `lc_messages` (the agent reads English log messages), `log_timezone`
   (UTC), `logging_collector` (self-managed, when no log file is found), `pg_stat_statements` (created, and
-  `pg_stat_statements.track` not `none`), `log_error_verbosity` (where pgaudit is loaded, not `terse`), `instances`
+  `pg_stat_statements.track` not `none`), `log_error_verbosity` (where pgaudit is loaded, or on Azure with a prefix that writes `%u`: not `terse`), `instances`
   (each replica answers), `replicas`, `log_files`, `log_analytics` (the server's rows in the last day) and
   `log_line_prefix` (the prefix, which of `%u`, `%c` and `%p` it
   lacks, and how a line's user is found), each `ok`, `warn` or `fail` with what to change.

@@ -136,7 +136,7 @@ public sealed class PgLineFormat
             return LevelMarker.IsMatch(start);
         }
         return r.Kind is PgRecordKind.ConnectionReceived or PgRecordKind.ConnectionAuthenticated or PgRecordKind.ConnectionAuthorized
-            or PgRecordKind.Disconnection
+            or PgRecordKind.EntraAuthorized or PgRecordKind.Disconnection
             ? LevelMarker.IsMatch(start)
             : _refusedTail!.IsMatch(start);
     }

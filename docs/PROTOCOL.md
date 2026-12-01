@@ -892,13 +892,33 @@ one of these, by its level and the start of its message (English messages only):
 
 | kind | record |
 |---|---|
-| connection | `LOG` `connection received:`, `connection authenticated:`, `connection authorized:`, `replication connection authorized:`, `disconnection:` |
+| connection | `LOG` `connection received:`, `connection authenticated:`, `connection authorized:`, `replication connection authorized:`, `disconnection:`; from 1.24.0 Azure's `Microsoft Entra ID connection authorized:` (below) |
 | failure | any `FATAL` or `PANIC`, with its `DETAIL` |
 | DDL | `LOG` `statement: ...` (the simple protocol) and `execute <name>: ...` (the extended protocol) |
 | pgaudit (from 1.14.0) | `LOG` `AUDIT: ...` of class `READ` or `WRITE`, grouped per minute (below) |
 
 Every other record is counted, not shipped. A record's `STATEMENT` is never shipped, nor the `DETAIL` of a DDL
 record (its parameters).
+
+**Azure's Microsoft Entra line** (from 1.24.0, `azure_files` and `azure_log_analytics` only). For a sign-in with a
+Microsoft Entra token, Azure Database for PostgreSQL writes a line of its own in the session, after `connection
+received:` and before `connection authenticated:`: `Microsoft Entra ID connection authorized: role=<role> UPN=<upn>
+role_oid=<oid>, token_oid=<oid>, unique_name=<name>` for a user, `... role=<role> appid=<application id> oid=<object
+id>` for a service principal. Under an Entra group's role, `UPN` and `token_oid` are the member's and `role_oid` the
+group's. The row's `message` is the line whole and its `user` the role (the text from `role=` to the ` UPN=` or
+` appid=` after it). With a prefix that names no user (Azure's `%t-%c-`), its `database` is `[unknown]` when the
+prefix has no `%d`, as the session names its database only on its sign-in. Any signed-in user can write the same text
+(`RAISE LOG`), so it ships only when it is Azure's:
+- with a prefix that names no user: when its session's start was read and it comes within its sign-in, by the
+  line's time: not in a second after the session's first `connection authenticated:`, `connection authorized:` or
+  `disconnection:`, not in the same second after the session's `connection authorized:` or `disconnection:` within
+  one read of the log, not more than 60 s after the session's start, and with no `CONTEXT`;
+- with a prefix that writes `%u`: when that user is the role it names and it has no `CONTEXT` (the probe warns where
+  `log_error_verbosity` is `terse`, which writes none).
+
+Any other copy counts as `unreadable` and in `counted.forged`. One whose session's start was not read (the log before
+it is gone, or `log_connections` is off), or that names no role, counts in `counted.entra_unverified`. In a log
+directory or through the RDS API the same text is counted as any other line.
 
 **Passwords** are replaced by `<redacted>` in every text the agent ships, the log's and `pg_stat_statements`': the
 string after the word `PASSWORD` (also after `password =` and `password =>`) in any quoting (`'...'`, `E'...'`,
@@ -943,9 +963,9 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 | `pg_stat_snapshot` | an entry of `pg_stat_statements`, per instance, taken when the task runs | `userid`, `user_name`, `dbid`, `database`, `queryid`, `toplevel`, `calls`, `rows`, `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `temp_blks_written`, `dealloc`, `stats_reset`, `instance`, `taken_at` |
 | `catalog_tables` | a table or view, per database | `schema_name`, `table_name`, `kind`, `row_estimate`, `approx_bytes`, `owner`, `snapshot_date`, `database` |
 | `catalog_columns` | a column, per database | `schema_name`, `table_name`, `position`, `column_name`, `data_type`, `snapshot_date`, `database` |
-| `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, `snapshot_date` |
+| `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, from 1.24.0 `entra_type`, `entra_object_id`, `entra_admin`, `entra_mfa`, `entra_synced`, then `snapshot_date` |
 | `catalog_grants` | a privilege on a table, a schema or the database, per database | `object_kind`, `schema_name`, `object_name`, `grantee`, `privilege_type`, `snapshot_date`, `database` |
-| `catalog_settings` | a logging setting, per instance | `name`, `setting`, `instance`, `snapshot_date` |
+| `catalog_settings` | a logging setting, per instance; from 1.24.0 also `pgaadauth.enable_group_sync` | `name`, `setting`, `instance`, `snapshot_date` |
 | `catalog_statement_text` | a statement's text, per instance; none with `storeRawQueryText: false` | `queryid`, `query`, `instance`, `snapshot_date` |
 
 - `pg_log`: `application_name` is null for stderr, which carries it only on the connection line; `command` is the
@@ -975,7 +995,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 
   From 1.22.0 the count row adds `look_backs` (reads of the log before the window for a session's sign-in),
   `counted.no_user` (records shipped without a user: their session's sign-in was not found) and `counted.forged`;
-  `log_bytes` is also given for `azure_files` and `azure_log_analytics`.
+  `log_bytes` is also given for `azure_files` and `azure_log_analytics`. From 1.24.0, `counted.entra_unverified`
+  (Azure's Microsoft Entra lines that could not be told to be Azure's, above).
 - `pg_stat_snapshot`: the statement follows the version of the extension installed in `options.database`, not
   the server's (a major upgrade keeps the old version until `ALTER EXTENSION pg_stat_statements UPDATE`): before
   1.9 (PostgreSQL 13) `toplevel`, `dealloc` and `stats_reset` are null, and before 1.8 `total_exec_time` is read
@@ -995,6 +1016,16 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   databases `azure_sys` and `azure_maintenance` run the service. `pg_stat_snapshot` and `catalog_statement_text` leave
   out their entries, `catalog_users` the role, and the per-database streams the databases. `rdsadmin` is never
   visited, on any platform.
+- Microsoft Entra roles (from 1.24.0): `catalog_users` reads the label Azure keeps on each Microsoft Entra role
+  (`pg_catalog.pg_shseclabel`, readable by every role), matched on the role's oid and the class `pg_authid`, never on
+  its name: provider `pgaadauth-int`, else `pgaadauth` for a role the first does not label. `entra_type` is `user`,
+  `service` or `group`, `unknown` for a label of no such type, and `''` for a role with no label (every role of a
+  server without Azure's Entra extension); `entra_object_id` is the label's object id in lower case, `''` when it has
+  none that is a GUID; `entra_admin`, `entra_mfa` and `entra_synced` are its flags `admin`, `mfa` and
+  `extensionmanaged` (a role made by group sync). The label's tenant id is never read out of it. A server where
+  `pg_shseclabel` cannot be read (SELECT revoked from PUBLIC) ships every role with the empty values. `catalog_settings`
+  ships `pgaadauth.enable_group_sync` by that name only: Azure's other `pgaadauth.` settings hold the tenant id and
+  Azure's endpoints.
 - Times: a time PostgreSQL stores as `infinity` or `-infinity` (`rolvaliduntil` of a role whose password never
   expires), or outside the years 1900 to 2299, is sent as null.
 
@@ -1012,7 +1043,7 @@ and `checks` (`name`, `status` `ok`/`warn`/`fail`, `message`): from 1.23.0 `entr
 verified; a sign-in that fails fails the probe instead), `role`, `logging`, `lc_messages`, `log_timezone`,
 `logging_collector` (self-managed, not on Azure; from 1.22.0 only when no log file is found), `pg_stat_statements`
 (a warning before extension 1.8, and from 1.21.0 when `pg_stat_statements.track` is `none`), `log_error_verbosity`
-(where pgaudit is loaded: a warning at `terse`), `instances` (each replica signed in to once), `replicas`,
+(where pgaudit is loaded, and from 1.24.0 on Azure where `log_line_prefix` writes `%u`: a warning at `terse`), `instances` (each replica signed in to once), `replicas`,
 `log_files` (for `azure_files`, the files listed and the oldest), `log_analytics` (for `azure_log_analytics`, the
 server's rows in the last day and the oldest kept: a failure with none, a warning when another table also holds them),
 and from 1.21.0 `log_line_prefix` (the prefix, and

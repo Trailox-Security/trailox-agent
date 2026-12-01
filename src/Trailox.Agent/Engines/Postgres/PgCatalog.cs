@@ -427,7 +427,16 @@ public sealed class PgCatalog
     {
         var date = Today();
         await using var conn = await FirstAsync(candidates, instance => OpenAsync(instance.Host, _database, ct));
-        await WriteAsync(conn, PgSql.Users, output, ct, new object[] { PgPlatform.Users(Platform) }, null, ("snapshot_date", (object?)date));
+        var platformOwn = new object[] { PgPlatform.Users(Platform) };
+        try
+        {
+            await WriteAsync(conn, PgSql.Users, output, ct, platformOwn, null, ("snapshot_date", (object?)date));
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+        {
+            // pg_shseclabel kept from the role: the privilege is checked before the first row, so none was written.
+            await WriteAsync(conn, PgSql.UsersWithoutLabels, output, ct, platformOwn, null, ("snapshot_date", (object?)date));
+        }
     }
 
     /// <summary>

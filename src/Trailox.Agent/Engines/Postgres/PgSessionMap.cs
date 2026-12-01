@@ -18,6 +18,14 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <item>🔴 A PROCESS ID IS REUSED. A record takes a process's sign-in only when that sign-in is the newest of the
 ///   process before the record, and no disconnection of it came between.</item>
 /// <item>Bounded: past <see cref="MaxSessions"/> sessions the older half is dropped.</item>
+/// <item>🔴 AZURE'S MICROSOFT ENTRA LINE (<see cref="PgEntraLine"/>) IS AZURE'S ONLY BEFORE ITS SESSION SIGNS IN. Azure
+///   writes it between <c>connection received:</c> and <c>connection authenticated:</c>, within the sign-in; the same
+///   text written later is someone's own (<c>RAISE LOG</c>), and is forged: a line of a second after the session's
+///   first sign-in line (<c>connection authenticated:</c>, <c>connection authorized:</c> or <c>disconnection:</c>), of
+///   the same second after its <c>connection authorized:</c> or <c>disconnection:</c> in the same read, or more than
+///   <see cref="SignInWithinMicros"/> after the session's start. Lines of one second are told apart by their order only
+///   within one read: the next window reads again the last seconds of the one before, and a look-back reads past where
+///   the read began. Its user is the role it names.</item>
 /// </list>
 /// </remarks>
 public sealed class PgSessionMap
@@ -62,6 +70,10 @@ public sealed class PgSessionMap
     private (long From, long To)? _reading;
     private int _count;
 
+    /// <summary>The read in progress: each window's read, and each look-back, is one of its own (<see cref="Session.SignInRead"/>).</summary>
+    private int _readId;
+    private int _readIds;
+
     public PgSessionMap(PgLineFormat format)
     {
         _format = format;
@@ -94,10 +106,20 @@ public sealed class PgSessionMap
         public string? User;
         public string Database = "";
         public string? Application;
+
+        /// <summary>The time of the session's first sign-in line read (<c>connection authenticated:</c> or after).</summary>
+        public long? SignInMicros;
+
+        /// <summary>The read in which its <c>connection authorized:</c> or <c>disconnection:</c> was last taken; 0 for none.</summary>
+        public int SignInRead;
     }
 
     /// <summary>A read of the log starts: what it parses until <see cref="EndRead"/> is one stretch read.</summary>
-    public void BeginRead() => _reading = null;
+    public void BeginRead()
+    {
+        _reading = null;
+        _readId = ++_readIds;
+    }
 
     public void EndRead()
     {
@@ -122,18 +144,22 @@ public sealed class PgSessionMap
     /// A look-back inside a read: it is a stretch of its own, which does not join the read in progress unless it
     /// reaches it. Returns what to give back to <see cref="EndLookBack"/>.
     /// </summary>
-    public (long From, long To)? BeginLookBack()
+    public LookBack BeginLookBack()
     {
-        var current = _reading;
+        var current = new LookBack(_reading, _readId);
         _reading = null;
+        _readId = ++_readIds;
         return current;
     }
 
-    public void EndLookBack((long From, long To)? current)
+    public void EndLookBack(LookBack current)
     {
         EndRead();
-        _reading = current;
+        (_reading, _readId) = (current.Reading, current.ReadId);
     }
+
+    /// <summary>The read a look-back interrupts, given back when it ends.</summary>
+    public readonly record struct LookBack((long From, long To)? Reading, int ReadId);
 
     /// <summary>The earliest time from which the log is read without a gap up to <paramref name="tsMicros"/>; null when it is not read.</summary>
     private long? ReadSince(long tsMicros)
@@ -178,6 +204,10 @@ public sealed class PgSessionMap
 
     private Outcome Complete(PgLogRecord r, PgRecordKind kind, Session? session)
     {
+        if (kind == PgRecordKind.EntraAuthorized)
+        {
+            return Entra(r, session);
+        }
         if (session != null)
         {
             Fill(r, session);
@@ -191,6 +221,34 @@ public sealed class PgSessionMap
             return Outcome.Complete;
         }
         return session == null ? Outcome.SessionUnknown : Outcome.NoUser;
+    }
+
+    /// <summary>
+    /// Azure's Microsoft Entra line: its user is the role it names, when it comes before its session's sign-in; after the
+    /// sign-in it is forged (its CONTEXT is looked at with its user, <see cref="PgEntraLine.Of"/>). With no session, a
+    /// look-back may find its start.
+    /// </summary>
+    private Outcome Entra(PgLogRecord r, Session? session)
+    {
+        if (session == null)
+        {
+            return Outcome.SessionUnknown;
+        }
+        var start = _format.HasSession && PgSessionId.StartMicros(r.SessionId) is { } began ? began : session.StartMicros;
+        var late = start != long.MinValue && r.TsMicros > start + SignInWithinMicros;
+        if (session.SignInMicros < r.TsMicros || session.SignInRead == _readId || late)
+        {
+            r.Forged = true;
+            return Outcome.Complete;
+        }
+        r.User = PgEntraLine.Role(r.Message) ?? "";
+        if (!_format.HasDatabase && r.Database.Length == 0)
+        {
+            // The session names its database on its sign-in, after this line: a look-back may have read it already.
+            r.Database = Unknown;
+        }
+        Fill(r, session);
+        return Outcome.Complete;
     }
 
     /// <summary>
@@ -284,6 +342,17 @@ public sealed class PgSessionMap
     /// </summary>
     private void Learn(Session? s, PgLogRecord r, PgRecordKind kind)
     {
+        if (s != null && kind is PgRecordKind.ConnectionAuthenticated or PgRecordKind.ConnectionAuthorized or PgRecordKind.Disconnection
+            && r.TsMicros != long.MinValue)
+        {
+            s.SignInMicros = Math.Min(s.SignInMicros ?? long.MaxValue, r.TsMicros);
+            if (kind != PgRecordKind.ConnectionAuthenticated)
+            {
+                // In Log Analytics two lines of one millisecond can swap (AzureLogAnalyticsReader): Azure's line and
+                // connection authenticated, which it precedes, but not across connection authorized as well.
+                s.SignInRead = _readId;
+            }
+        }
         string? user = null, database = null, host = null, port = null, app = null;
         if (kind == PgRecordKind.ConnectionAuthorized && Authorized.Match(r.Message) is { Success: true } a)
         {
@@ -314,7 +383,8 @@ public sealed class PgSessionMap
     /// <summary>What the prefix lacks, from the session. Before its sign-in a session's user is "[unknown]", as %u writes it.</summary>
     private void Fill(PgLogRecord r, Session s)
     {
-        var early = s.User == null && r.Kind is PgRecordKind.ConnectionReceived or PgRecordKind.ConnectionAuthenticated;
+        var early = s.User == null
+            && r.Kind is PgRecordKind.ConnectionReceived or PgRecordKind.EntraAuthorized or PgRecordKind.ConnectionAuthenticated;
         if (!_format.HasUser && r.User.Length == 0)
         {
             r.User = s.User ?? (early ? Unknown : "");

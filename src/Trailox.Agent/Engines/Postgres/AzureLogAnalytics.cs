@@ -480,7 +480,8 @@ public sealed class ArmLogAnalyticsQuery : IAzureLogQuery
 /// (<c>connection authorized</c> before <c>connection authenticated</c> in 87 of 981 sessions by time alone, measured);
 /// by id, none of the 6,480 rows measured was out of order. The id is a version-1 UUID whose text begins with the low
 /// bits of its time, which wrap about every 7 minutes: two lines of one millisecond can still swap at a wrap. That is
-/// rare, and swaps two lines of one sign-in, which the session map reads in either order.
+/// rare, and swaps two lines of one sign-in, which the session map reads in either order; Azure's Microsoft Entra line
+/// it places by the session's <c>connection authorized:</c>, not by <c>connection authenticated:</c>, the line after it.
 /// </para>
 /// <para>
 /// A page that Azure cuts short is read again with half as many rows: a page counts only when it is whole. Pages are
