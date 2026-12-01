@@ -46,6 +46,9 @@ public sealed class PgSource : IEngineSource
     private readonly IReadOnlyList<PgInstance> _instances;
     private readonly string? _logDirectory;
 
+    /// <summary>Microsoft Graph, with <c>options.entra_group_members: graph</c>; null otherwise.</summary>
+    private readonly IEntraGraph? _graph;
+
     /// <summary>The platform, once the server gave a definite answer: it does not change while the agent runs.</summary>
     private string? _platform;
 
@@ -83,12 +86,15 @@ public sealed class PgSource : IEngineSource
     public const string AzureDefaultPrefix = "%t-%c-";
 
     /// <param name="entraCredential">The identity for <c>options.azure_sign_in: entra</c>; by default the agent's Azure identity.</param>
+    /// <param name="graph">Microsoft Graph for <c>options.entra_group_members: graph</c>; by default as the agent's Azure identity.</param>
     public PgSource(EndpointConfig endpoint, IRdsLogs? rds = null, Func<DateTime>? utcNow = null, IAzureLogFiles? azure = null,
-        HttpClient? http = null, IAzureLogQuery? logAnalytics = null, Azure.Core.TokenCredential? entraCredential = null)
+        HttpClient? http = null, IAzureLogQuery? logAnalytics = null, Azure.Core.TokenCredential? entraCredential = null,
+        IEntraGraph? graph = null)
     {
         _endpoint = endpoint;
         _catalog = new PgCatalog(endpoint, entraCredential);
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _graph = PostgresEngine.GraphGroupMembers(endpoint) ? graph ?? new GraphEntra(http ?? new HttpClient()) : null;
         var source = endpoint.Options.GetValueOrDefault("log_source");
         if (source == PostgresEngine.LogSourceRdsApi)
         {
@@ -127,9 +133,11 @@ public sealed class PgSource : IEngineSource
                 : _azure != null ? PostgresEngine.LogSourceAzureFiles
                 : _logAnalytics != null ? PostgresEngine.LogSourceAzureLogAnalytics
                 : PostgresEngine.LogSourceFile,
+            EntraGroupMembers = _graph != null,
         };
         string version;
         Dictionary<string, string> settings;
+        List<PgEntraGroupMembers.Group>? entraGroups = null;
         await using (var conn = await _catalog.OpenAsync(_endpoint.Host, _catalog.Database, ct))
         {
             (caps.ServerVersionNum, version) = await ScalarPairAsync(conn, PgSql.ServerVersion, ct);
@@ -157,6 +165,10 @@ public sealed class PgSource : IEngineSource
             var extension = await ScalarAsync(conn, PgSql.StatStatementsVersion, ct) as string;
             caps.StatStatements = extension != null;
             checks.Add(PgProbeChecks.StatStatements(extension, settings, _catalog.Database));
+            if (_graph != null)
+            {
+                (entraGroups, _) = await _catalog.EntraGroupsAsync(conn, ct);
+            }
             var aurora = caps.Platform == PgPlatform.Aurora;
             if (_rds != null)
             {
@@ -169,6 +181,10 @@ public sealed class PgSource : IEngineSource
         if (_instances.Count > 1)
         {
             checks.Add(await ReplicasAnswerAsync(ct));
+        }
+        if (_graph != null)
+        {
+            checks.Add(await GroupMembersCheckAsync(_graph, entraGroups ?? new List<PgEntraGroupMembers.Group>(), ct));
         }
         var (instances, logChecks, format) = _rds != null ? await RdsLogsAsync(ct)
             : _azure != null ? await AzureLogsAsync(ct)
@@ -218,6 +234,17 @@ public sealed class PgSource : IEngineSource
                 return await StreamedAsync((rows, token) => _catalog.StatementTextAsync(_instances, rows, token), ct);
             case Streams.CatalogUsers:
                 return await StreamedAsync((rows, token) => _catalog.UsersAsync(CatalogInstances, rows, token), ct);
+            case Streams.CatalogEntraGroupMembers:
+                if (_graph is not { } graph)
+                {
+                    throw new SourceException("not configured: options.entra_group_members is not graph") { MissingOptionalGrant = true };
+                }
+                return await StreamedAsync(async (rows, token) =>
+                {
+                    var date = _utcNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                    var (groups, cut) = await _catalog.EntraGroupsAsync(CatalogInstances, token);
+                    await PgEntraGroupMembers.WriteAsync(groups, cut, graph, rows, date, token);
+                }, ct);
             case Streams.CatalogTables:
             case Streams.CatalogColumns:
             case Streams.CatalogGrants:
@@ -226,6 +253,39 @@ public sealed class PgSource : IEngineSource
                 return null;
         }
     }
+
+    /// <summary>
+    /// The <c>entra_group_members</c> check: the Microsoft Graph permissions in the agent's token, and one read of the first
+    /// group's members, which says whether Graph refuses it.
+    /// </summary>
+    internal static async Task<PostgresCheck> GroupMembersCheckAsync(IEntraGraph graph, IReadOnlyList<PgEntraGroupMembers.Group> groups,
+        CancellationToken ct, TimeSpan? within = null)
+    {
+        // The probe waits on Graph for a minute at most: a Graph that does not answer must not hold up the check-in.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(within ?? GraphProbeTime);
+        try
+        {
+            var roles = await graph.RolesAsync(limit.Token);
+            EntraGroupRead? first = null;
+            if (EntraGraphPermissions.ReadsMembers(roles) && groups.FirstOrDefault(g => g.ObjectId.Length > 0) is { } group)
+            {
+                first = (await graph.MembersAsync(group.ObjectId, 1, limit.Token)).Read;
+            }
+            return PgProbeChecks.EntraGroupMembers(roles, groups.Count, first);
+        }
+        catch (SourceException ex)
+        {
+            return PgProbeChecks.EntraGroupMembersFailed(ex.Message);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return PgProbeChecks.EntraGroupMembersFailed($"Microsoft Graph did not answer within {(int)(within ?? GraphProbeTime).TotalSeconds} s");
+        }
+    }
+
+    /// <summary>The longest the probe waits on Microsoft Graph.</summary>
+    internal static readonly TimeSpan GraphProbeTime = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// Where the catalog is read: the first replica when there is one (a physical replica's catalog is the primary's), and

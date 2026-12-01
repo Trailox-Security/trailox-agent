@@ -221,8 +221,7 @@ public static class PgSql
                     WHEN 'type=service' = ANY(e.tokens) THEN 'service'
                     WHEN 'type=group' = ANY(e.tokens) THEN 'group'
                     ELSE 'unknown' END AS entra_type,
-               coalesce((SELECT lower(substr(t, 5)) FROM unnest(e.tokens) t
-                         WHERE t ~ '^oid=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' LIMIT 1), '') AS entra_object_id,
+               {{EntraObjectId}} AS entra_object_id,
                coalesce('admin' = ANY(e.tokens), false) AS entra_admin,
                coalesce('mfa' = ANY(e.tokens), false) AS entra_mfa,
                coalesce('extensionmanaged' = ANY(e.tokens), false) AS entra_synced
@@ -230,6 +229,25 @@ public static class PgSql
         {{EntraLabel}}
         WHERE r.rolname <> ALL($1::text[])
         ORDER BY r.rolname
+        """;
+
+    /// <summary>The object id in a role's label (<see cref="EntraLabel"/>), in lower case, when it is a GUID; '' otherwise.</summary>
+    private const string EntraObjectId = """
+        coalesce((SELECT lower(substr(t, 5)) FROM unnest(e.tokens) t
+                  WHERE t ~ '^oid=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' LIMIT 1), '')
+        """;
+
+    /// <summary>
+    /// The roles Azure labels as Microsoft Entra groups, with their object ids, less the platform's own ($1): the groups
+    /// whose members <c>catalog_entra_group_members</c> reads from Microsoft Graph. At most $2 rows.
+    /// </summary>
+    public const string EntraGroups = $$"""
+        SELECT r.rolname AS role_name, {{EntraObjectId}} AS object_id
+        FROM pg_roles r
+        {{EntraLabel}}
+        WHERE 'type=group' = ANY(e.tokens) AND r.rolname <> ALL($1::text[])
+        ORDER BY r.rolname
+        LIMIT $2
         """;
 
     /// <summary>

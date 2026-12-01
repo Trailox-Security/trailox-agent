@@ -46,7 +46,7 @@ public sealed class PostgresEngine : IEngine
     private static readonly HashSet<string> KnownOptions = new(StringComparer.Ordinal)
     {
         "log_source", "instances", "rds_region", "log_directory", "database", "azure_subscription", "azure_resource_group", "azure_server",
-        "azure_workspace_id", "azure_log_table", "azure_sign_in",
+        "azure_workspace_id", "azure_log_table", "azure_sign_in", "entra_group_members",
     };
 
     private static readonly string[] RdsOptions = { "instances", "rds_region" };
@@ -138,7 +138,41 @@ public sealed class PostgresEngine : IEngine
                 + $"rows in Log Analytics) or {LogSourceFile} (a self-managed server's log directory)");
         }
         ValidateSignIn(e, source, problems);
+        ValidateGroupMembers(e, source, problems);
         return problems;
+    }
+
+    public const string GroupMembersGraph = "graph";
+    public const string GroupMembersOff = "off";
+
+    /// <summary>
+    /// Whether the agent reads the members of the server's Microsoft Entra groups from Microsoft Graph
+    /// (<c>options.entra_group_members: graph</c>).
+    /// </summary>
+    public static bool GraphGroupMembers(EndpointConfig e) =>
+        e.Options.TryGetValue("entra_group_members", out var members) && members.Trim() == GroupMembersGraph;
+
+    /// <summary>
+    /// <c>options.entra_group_members</c>: off unless asked for. Graph is read as the agent's Azure identity, the one an
+    /// Azure log source signs in with.
+    /// </summary>
+    private static void ValidateGroupMembers(EndpointConfig e, string source, List<string> problems)
+    {
+        if (!e.Options.TryGetValue("entra_group_members", out var members))
+        {
+            return;
+        }
+        if (members is not (GroupMembersGraph or GroupMembersOff))
+        {
+            problems.Add($"options.entra_group_members: {GroupMembersGraph} (read the members of the server's Microsoft Entra groups from "
+                + $"Microsoft Graph) or {GroupMembersOff} (the default)");
+            return;
+        }
+        if (members == GroupMembersGraph && source is not (LogSourceAzureFiles or LogSourceAzureLogAnalytics))
+        {
+            problems.Add($"options.entra_group_members: {GroupMembersGraph} only with log_source: {AzureSources} (Azure Database for "
+                + "PostgreSQL flexible server, read as the agent's Azure identity)");
+        }
     }
 
     /// <summary>Whether the endpoint signs in with the agent's Microsoft Entra identity (<c>options.azure_sign_in: entra</c>).</summary>

@@ -440,6 +440,39 @@ public sealed class PgCatalog
     }
 
     /// <summary>
+    /// The server's Microsoft Entra group roles (<see cref="PgSql.EntraGroups"/>), at most <see cref="PgEntraGroupMembers.MaxGroups"/>,
+    /// and whether there were more. Roles belong to the server, so one database is enough.
+    /// </summary>
+    public async Task<(List<PgEntraGroupMembers.Group> Groups, bool Cut)> EntraGroupsAsync(IReadOnlyList<PgInstance> candidates, CancellationToken ct)
+    {
+        await using var conn = await FirstAsync(candidates, instance => OpenAsync(instance.Host, _database, ct));
+        return await EntraGroupsAsync(conn, ct);
+    }
+
+    /// <summary>The server's Microsoft Entra group roles, on a connection already open; none where the labels cannot be read.</summary>
+    internal async Task<(List<PgEntraGroupMembers.Group> Groups, bool Cut)> EntraGroupsAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        var groups = new List<PgEntraGroupMembers.Group>();
+        await using var cmd = new NpgsqlCommand(PgSql.EntraGroups, conn);
+        cmd.Parameters.Add(new NpgsqlParameter { Value = PgPlatform.Users(Platform) });
+        cmd.Parameters.Add(new NpgsqlParameter { Value = PgEntraGroupMembers.MaxGroups + 1 });
+        try
+        {
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                groups.Add(new PgEntraGroupMembers.Group(reader.GetString(0), reader.GetString(1)));
+            }
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+        {
+            // pg_shseclabel kept from the role (UsersAsync): no label says which roles are groups.
+        }
+        var cut = groups.Count > PgEntraGroupMembers.MaxGroups;
+        return (cut ? groups.GetRange(0, PgEntraGroupMembers.MaxGroups) : groups, cut);
+    }
+
+    /// <summary>
     /// A catalog stream that lives in each database (tables, columns, grants): every database the role may connect to, one
     /// at a time, at most <see cref="PgSql.MaxDatabases"/>. A database that refuses the connection is skipped.
     /// </summary>

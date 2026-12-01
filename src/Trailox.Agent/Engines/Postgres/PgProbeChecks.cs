@@ -45,6 +45,60 @@ public static class PgProbeChecks
         Ok("entra_sign_in", $"signed in as {role} with a Microsoft Entra token of {identity?.ToString() ?? "the agent's Azure identity"}, "
             + $"over TLS with the server's certificate verified for {host}");
 
+    /// <summary>
+    /// <c>entra_group_members</c> (<c>options.entra_group_members: graph</c>): the Microsoft Graph permissions in the agent's
+    /// token, and how Graph answered a read of the first group's members (null when none was made).
+    /// </summary>
+    /// <remarks>
+    /// 🔴 SAY THE REACH PLAINLY. Both permissions are the whole tenant's, with an administrator's consent:
+    ///    <c>GroupMember.Read.All</c> reads the membership of every group, <c>User.ReadBasic.All</c> every user's basic
+    ///    profile. Neither can be narrowed to the groups the server maps; only what the agent reads is.
+    /// </remarks>
+    /// <param name="roles">The token's permissions; null when they could not be read from it.</param>
+    public static PostgresCheck EntraGroupMembers(IReadOnlyList<string>? roles, int groups, EntraGroupRead? first)
+    {
+        const string name = "entra_group_members";
+        if (!EntraGraphPermissions.ReadsMembers(roles))
+        {
+            return Warn(name, "the agent's Azure identity has no Microsoft Graph application permission that reads group members: grant it "
+                + "GroupMember.Read.All. An administrator consents to it for the whole tenant: it reads the membership of every group "
+                + $"there, though the agent reads only the {Groups(groups)} this server maps");
+        }
+        if (first == EntraGroupRead.Denied)
+        {
+            return Warn(name, "Microsoft Graph refused to read the members of a group this server maps (403 Authorization_RequestDenied): "
+                + (roles == null
+                    ? "grant the agent's identity GroupMember.Read.All with an administrator's consent, and Member.Read.Hidden for a "
+                        + "group whose membership is hidden"
+                    : "a group whose membership is hidden also needs Member.Read.Hidden, with an administrator's consent"));
+        }
+        if (first == EntraGroupRead.Failed)
+        {
+            return Warn(name, "Microsoft Graph could not answer the read of a group this server maps: that group ships as failed");
+        }
+        if (!EntraGraphPermissions.ReadsNames(roles))
+        {
+            return Warn(name, $"reads the members of the {Groups(groups)} this server maps, but users come with their object ids only: "
+                + "grant User.ReadBasic.All for their names and UPNs. An administrator consents to it for the whole tenant: it reads "
+                + "every user's basic profile there");
+        }
+        if (roles == null)
+        {
+            return Ok(name, groups == 0
+                ? "Microsoft Graph gave the agent a token; the server maps no Microsoft Entra group yet"
+                : $"reads the members of the {Groups(groups)} this server maps from Microsoft Graph");
+        }
+        return Ok(name, groups == 0
+            ? "Microsoft Graph permissions in place; the server maps no Microsoft Entra group yet"
+            : $"reads the members of the {Groups(groups)} this server maps from Microsoft Graph, with users' names and UPNs");
+    }
+
+    /// <summary><c>entra_group_members</c> when Microsoft Graph could not be asked at all: no token, a refused token, throttling.</summary>
+    public static PostgresCheck EntraGroupMembersFailed(string message) =>
+        Warn("entra_group_members", $"group members cannot be read: {message}");
+
+    private static string Groups(int groups) => groups == 1 ? "1 Microsoft Entra group" : $"{groups} Microsoft Entra groups";
+
     /// <remarks>The logging collector is checked once the log directory is listed: <see cref="LoggingCollector"/>.</remarks>
     public static IEnumerable<PostgresCheck> Settings(IReadOnlyDictionary<string, string> s, string logSource, string platform = "")
     {

@@ -503,6 +503,24 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     counts as forged, and one whose session's start is not in the log as `entra_unverified`. With a `log_line_prefix`
     that writes `%u`, no session is followed: the line ships when it names that user, and the probe warns about
     `log_error_verbosity = terse`, which leaves a function's copy without the CONTEXT that tells it apart.
+- **Microsoft Entra group members from Microsoft Graph** (from 1.24.0, opt-in, off by default):
+  `options.entra_group_members: graph`, with `log_source` `azure_files` or `azure_log_analytics`. Once a day, for each
+  role the server labels as a Microsoft Entra group, the agent reads that group's members, nested groups' members
+  included, from Microsoft Graph (`GET /v1.0/groups/{id}/transitiveMembers`), as its Azure identity with an
+  application token for `https://graph.microsoft.com/.default`, and ships them in `catalog_entra_group_members`.
+  This lists a group's members where PostgreSQL cannot: while `pgaadauth.enable_group_sync` is off. It reads only
+  the groups the server maps, and ships each member's object id, type (user, service principal, group...), display
+  name and UPN. 🔒 It needs Microsoft Graph application permissions, and both reach the whole tenant:
+  - `GroupMember.Read.All` (required) reads the membership of **every group in the tenant**;
+  - `User.ReadBasic.All` (optional) gives users' names and UPNs, and reads **every user's basic profile in the
+    tenant**. Without it, a user member comes with its object id only.
+
+  Neither can be narrowed to some groups, and an administrator of the tenant must consent to each. For a managed
+  identity, assign them to its service principal with Microsoft Graph PowerShell or the Graph API; the portal's API
+  permissions page is for app registrations only. A new permission can take up to a day to reach its token.
+  A group whose membership is hidden needs `Member.Read.Hidden` too, else it ships as `denied`; a group Graph fails to
+  answer ships as `failed`, and the others are still read. The probe's `entra_group_members` check names a missing
+  permission, and waits on Graph for a minute at most.
 - **The probe's checks:** `entra_sign_in` (with `azure_sign_in: entra`: the identity the token was issued to), `role`,
   `logging`, `lc_messages` (the agent reads English log messages), `log_timezone`
   (UTC), `logging_collector` (self-managed, when no log file is found), `pg_stat_statements` (created, and
