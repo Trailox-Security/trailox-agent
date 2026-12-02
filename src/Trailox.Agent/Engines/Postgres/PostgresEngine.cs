@@ -18,7 +18,9 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <item><c>rds_api</c>: <c>instances</c> (the instance identifiers, primary first, each <c>id</c> or <c>id=host</c>)
 ///   and <c>rds_region</c>; the agent's own AWS identity reads the log files;</item>
 /// <item><c>azure_files</c>: <c>azure_subscription</c>, <c>azure_resource_group</c> and <c>azure_server</c>; the
-///   agent's own Azure identity lists the log files (<see cref="ArmAzureLogFiles"/>);</item>
+///   agent's own Azure identity lists the log files (<see cref="ArmAzureLogFiles"/>); with either Azure source,
+///   <c>instances</c> (1.25.0) lists the primary and then its read replicas, each read as the primary is
+///   (<see cref="AzureInstances"/>);</item>
 /// <item><c>azure_log_analytics</c>: the same three, and optionally <c>azure_workspace_id</c> (query the workspace, not
 ///   the server) and <c>azure_log_table</c> (<c>PGSQLServerLogs</c> or <c>AzureDiagnostics</c>; default: the one the
 ///   server's rows are in); the agent's own Azure identity queries them (<see cref="ArmLogAnalyticsQuery"/>);</item>
@@ -49,7 +51,6 @@ public sealed class PostgresEngine : IEngine
         "azure_workspace_id", "azure_log_table", "azure_sign_in", "entra_group_members",
     };
 
-    private static readonly string[] RdsOptions = { "instances", "rds_region" };
     private static readonly string[] AzureOptions = { "azure_subscription", "azure_resource_group", "azure_server" };
     private static readonly string[] LogAnalyticsOptions = { "azure_workspace_id", "azure_log_table" };
     private const string AzureSources = LogSourceAzureFiles + " or " + LogSourceAzureLogAnalytics;
@@ -210,12 +211,24 @@ public sealed class PostgresEngine : IEngine
         {
             problems.Add($"tls: true with options.azure_sign_in: {SignInEntra}: the token is sent only inside TLS, with the server's certificate checked");
         }
-        if (!e.Host.EndsWith(AzureHostSuffix, StringComparison.OrdinalIgnoreCase) || e.Host.Length == AzureHostSuffix.Length)
+        if (!IsAzureName(e.Host))
         {
             problems.Add($"host: the server's own name, e.g. orders{AzureHostSuffix}, with options.azure_sign_in: {SignInEntra}: the agent "
                 + "checks the server's certificate against it, and sends its token to no other host");
         }
+        else if (e.Options.ContainsKey("instances") && (source is LogSourceAzureFiles or LogSourceAzureLogAnalytics)
+            && AzureServerPattern.IsMatch(e.Options.GetValueOrDefault("azure_server", "")))
+        {
+            foreach (var replica in AzureInstances(e, out _).Skip(1).Where(i => !IsAzureName(i.Host)))
+            {
+                problems.Add($"options.instances: {replica.Id}'s host must be its own name, e.g. {replica.Id}{AzureHostSuffix}, with "
+                    + $"options.azure_sign_in: {SignInEntra}: the agent checks each server's certificate against it, and sends its token to no other host");
+            }
+        }
     }
+
+    private static bool IsAzureName(string host) =>
+        host.EndsWith(AzureHostSuffix, StringComparison.OrdinalIgnoreCase) && host.Length > AzureHostSuffix.Length;
 
     private static void OnlyWith(EndpointConfig e, IEnumerable<string> keys, string source, List<string> problems)
     {
@@ -244,7 +257,7 @@ public sealed class PostgresEngine : IEngine
 
     private static void ValidateAzure(EndpointConfig e, List<string> problems)
     {
-        OnlyWith(e, RdsOptions, LogSourceRdsApi, problems);
+        OnlyWith(e, new[] { "rds_region" }, LogSourceRdsApi, problems);
         OnlyWith(e, new[] { "log_directory" }, LogSourceFile, problems);
         if (!SubscriptionPattern.IsMatch(e.Options.GetValueOrDefault("azure_subscription", "")))
         {
@@ -257,6 +270,11 @@ public sealed class PostgresEngine : IEngine
         if (!AzureServerPattern.IsMatch(e.Options.GetValueOrDefault("azure_server", "")))
         {
             problems.Add("options.azure_server: the flexible server's name, the first label of its host (orders for orders.postgres.database.azure.com)");
+        }
+        else if (e.Options.ContainsKey("instances"))
+        {
+            AzureInstances(e, out var instanceProblems);
+            problems.AddRange(instanceProblems);
         }
     }
 
@@ -276,7 +294,8 @@ public sealed class PostgresEngine : IEngine
 
     private static void ValidateFile(EndpointConfig e, List<string> problems)
     {
-        OnlyWith(e, RdsOptions, LogSourceRdsApi, problems);
+        OnlyWith(e, new[] { "rds_region" }, LogSourceRdsApi, problems);
+        OnlyWith(e, new[] { "instances" }, $"{LogSourceRdsApi}, {AzureSources}", problems);
         OnlyWith(e, AzureOptions, AzureSources, problems);
         OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
         var dir = e.Options.GetValueOrDefault("log_directory", "");
@@ -327,6 +346,80 @@ public sealed class PostgresEngine : IEngine
         }
         return list;
     }
+
+    /// <summary>
+    /// The servers of an Azure source, primary first (1.25.0): <c>options.azure_server</c> alone, or with
+    /// <c>options.instances</c> the primary (its <c>azure_server</c>) and then its read replicas, each <c>server</c> or
+    /// <c>server=host</c>. A replica's host, when not given, is the primary's with the replica's name as its first label
+    /// (<c>orders-r1.postgres.database.azure.com</c> beside <c>orders.postgres.database.azure.com</c>); where the primary's host
+    /// does not begin with its name (an address), the replica must be listed as <c>server=host</c>.
+    /// </summary>
+    /// <remarks>
+    /// An Azure read replica is a server of its own, with its own log, its own diagnostic setting and its own name; its
+    /// roles and their Entra mappings are the primary's, by replication. The high-availability standby serves no client and
+    /// is never listed.
+    /// </remarks>
+    /// <param name="problems">What is wrong with <c>options.instances</c>, as Validate reports it; empty when nothing is.</param>
+    public static IReadOnlyList<PgInstance> AzureInstances(EndpointConfig e, out List<string> problems)
+    {
+        problems = new List<string>();
+        var primary = e.Options.GetValueOrDefault("azure_server", "");
+        var list = new List<PgInstance> { new(primary, e.Host, "primary") };
+        if (!e.Options.TryGetValue("instances", out var raw))
+        {
+            return list;
+        }
+        var items = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (items.Length == 0 || items[0] != primary)
+        {
+            problems.Add($"options.instances: the primary first, as its azure_server ({primary}), then each read replica's server name, "
+                + $"separated by commas: {primary}, {primary}-replica-1");
+            return list;
+        }
+        var malformed = new List<string>();
+        foreach (var item in items.Skip(1))
+        {
+            var eq = item.IndexOf('=');
+            var id = eq < 0 ? item : item[..eq].Trim();
+            var host = eq < 0 ? "" : item[(eq + 1)..].Trim();
+            if (!AzureServerPattern.IsMatch(id) || (host.Length > 0 && !HostPattern.IsMatch(host)))
+            {
+                malformed.Add(item);
+                continue;
+            }
+            if (list.Any(i => i.Id == id))
+            {
+                problems.Add($"options.instances: {id} is listed twice");
+                continue;
+            }
+            if (host.Length == 0)
+            {
+                if (AzureReplicaHost(e.Host, primary, id) is not { } derived)
+                {
+                    problems.Add($"options.instances: list {id} as {id}=<its host>: host does not begin with {primary}., so a replica's "
+                        + "cannot be derived from it");
+                    continue;
+                }
+                host = derived;
+            }
+            list.Add(new PgInstance(id, host, "replica"));
+        }
+        if (malformed.Count > 0)
+        {
+            problems.Insert(0, "options.instances: each read replica as its flexible server's name (lower-case letters, digits and '-') or "
+                + $"name=host (not a server name: {string.Join(", ", malformed)})");
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// An Azure replica's host, from the primary's: the primary's with its first label, the server's name, replaced. Null
+    /// when the host does not begin with the server's name (an address, or another name).
+    /// </summary>
+    internal static string? AzureReplicaHost(string primaryHost, string primary, string replica) =>
+        primaryHost.StartsWith(primary + ".", StringComparison.OrdinalIgnoreCase) && primaryHost.Length > primary.Length + 1
+            ? replica + primaryHost[primary.Length..]
+            : null;
 
     /// <summary>
     /// A replica's host, from the primary's: only when that is the primary's own RDS instance endpoint, whose first label is

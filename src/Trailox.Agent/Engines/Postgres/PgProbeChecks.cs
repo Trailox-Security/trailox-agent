@@ -317,6 +317,35 @@ public static class PgProbeChecks
 
     private static string ReplicaCount(long n) => n == 1 ? "1 replica" : $"{n} replicas";
 
+    /// <summary>
+    /// How Azure names a read replica's connection to its primary: <c>azure_asyncreplica_</c> and an id, never the
+    /// replica's server name (measured on a flexible server, PostgreSQL 17).
+    /// </summary>
+    public const string AzureReadReplicaPrefix = "azure_asyncreplica_";
+
+    /// <summary>
+    /// The <c>replicas</c> check on Azure (1.25.0): the read replicas streaming from the primary against those listed in
+    /// <c>options.instances</c>. A read replica serves reads, sign-ins and schema changes that only its own log holds.
+    /// </summary>
+    /// <remarks>
+    /// 🔴 NOT A COUNT OF pg_stat_replication: with high availability on, Azure's standby streams too, on two connections
+    ///    (<c>azure_standby_&lt;id&gt;_standby</c> and <c>&lt;server&gt;-&lt;suffix&gt;</c>, both <c>quorum</c> in
+    ///    <c>synchronous_standby_names</c>), and serves no client: counted, every HA server would warn of two replicas it
+    ///    does not have (measured: three rows for one replica). Only Azure's own read replica name counts, so
+    ///    a customer's logical replication (a CDC tool's slot) is not counted either.
+    /// </remarks>
+    /// <param name="streaming">The application_name of each connection streaming from the server.</param>
+    public static PostgresCheck AzureReplicas(IReadOnlyList<string> streaming, int listed)
+    {
+        var read = streaming.Count(s => s.StartsWith(AzureReadReplicaPrefix, StringComparison.Ordinal));
+        string Count(long n) => n == 1 ? "1 read replica" : $"{n} read replicas";
+        return read > listed
+            ? Warn("replicas", $"{Count(read)} {(read == 1 ? "streams" : "stream")} from the primary and {listed} "
+                + $"{(listed == 1 ? "is" : "are")} listed in options.instances: the reads, sign-ins and schema changes on "
+                + $"{Count(read - listed)} are not read. List each after the primary (az postgres flexible-server replica list names them)")
+            : Ok("replicas", listed == 0 ? "no read replica" : $"{Count(listed)} {(listed == 1 ? "is" : "are")} read");
+    }
+
     /// <summary>How many minutes one file covers: the smallest gap between the names of the newest files; 0 when unknown.</summary>
     public static int FileMinutes(IReadOnlyList<long> startsMicros)
     {

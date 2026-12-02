@@ -6,9 +6,9 @@ using Streams = Trailox.Agent.Protocol.ProtocolInfo.Streams;
 namespace Trailox.Agent.Engines.Postgres;
 
 /// <summary>
-/// One PostgreSQL source: its servers (the primary and, on RDS, the replicas listed in agent.yaml), the server log of
-/// each, read through the RDS API, Azure's server log download or from a mounted directory, and the SQL reads of
-/// <see cref="PgCatalog"/>.
+/// One PostgreSQL source: its servers (the primary and, on RDS and Azure, the replicas listed in agent.yaml), the server
+/// log of each, read through the RDS API, Azure's server log download or Log Analytics, or from a mounted directory, and
+/// the SQL reads of <see cref="PgCatalog"/>.
 /// </summary>
 public sealed class PgSource : IEngineSource
 {
@@ -25,20 +25,21 @@ public sealed class PgSource : IEngineSource
     private readonly PgCatalog _catalog;
     private readonly IRdsLogs? _rds;
 
-    /// <summary>The server's log files on Azure (<c>log_source: azure_files</c>); null for any other source.</summary>
-    private readonly IAzureLogFiles? _azure;
+    /// <summary>Each server's log files on Azure (<c>log_source: azure_files</c>), by instance id; null for any other source.</summary>
+    private readonly IReadOnlyDictionary<string, IAzureLogFiles>? _azure;
 
-    /// <summary>The server's rows in Log Analytics (<c>log_source: azure_log_analytics</c>); null for any other source.</summary>
-    private readonly IAzureLogQuery? _logAnalytics;
+    /// <summary>Each server's rows in Log Analytics (<c>log_source: azure_log_analytics</c>), by instance id; null for any other source.</summary>
+    private readonly IReadOnlyDictionary<string, IAzureLogQuery>? _logAnalytics;
 
     /// <summary>The Log Analytics table given in <c>options.azure_log_table</c>; null to read the one the rows are in.</summary>
     private readonly string? _givenTable;
 
     /// <summary>
-    /// Where the server's rows in Log Analytics are read (<see cref="LogTargetOf"/>), from the newest probe, or the first
-    /// window when no probe found it: null until then. No window reads a table it has not seen the rows in.
+    /// Where each server's rows in Log Analytics are read (<see cref="LogTargetOf"/>), by instance id, from the newest probe,
+    /// or the first window when no probe found it. No window reads a table it has not seen the rows in. A replica's rows
+    /// go where its own diagnostic setting sends them, which need not be where the primary's go.
     /// </summary>
-    private AzureLogTarget? _logTarget;
+    private readonly Dictionary<string, AzureLogTarget> _logTargets = new(StringComparer.Ordinal);
 
     /// <summary>The Region's RDS API calls, shared with this agent's other sources there; null without the RDS API.</summary>
     private readonly RdsCallBudget? _budget;
@@ -77,19 +78,24 @@ public sealed class PgSource : IEngineSource
     private PgLineFormat? _prefix;
 
     /// <summary>
-    /// The sessions of the server's log, for a prefix that names no user (<see cref="PgSessionMap"/>): kept from window to
-    /// window, and started again when the prefix changes.
+    /// The sessions of each server's log, by instance id, for a prefix that names no user (<see cref="PgSessionMap"/>):
+    /// kept from window to window, and started again when the prefix changes; null while the prefix names the user. One
+    /// map per server: Azure's session id (<c>%c</c>, the process's start and pid) is unique on one server only.
     /// </summary>
-    private PgSessionMap? _sessions;
+    private Dictionary<string, PgSessionMap>? _sessions;
 
     /// <summary>Azure's default <c>log_line_prefix</c>, read until a probe reads the server's own.</summary>
     public const string AzureDefaultPrefix = "%t-%c-";
 
+    /// <param name="azure">The primary's log files, for <c>log_source: azure_files</c>; by default read through Azure's API.</param>
+    /// <param name="logAnalytics">The primary's rows, for <c>log_source: azure_log_analytics</c>; by default queried in Log Analytics.</param>
     /// <param name="entraCredential">The identity for <c>options.azure_sign_in: entra</c>; by default the agent's Azure identity.</param>
     /// <param name="graph">Microsoft Graph for <c>options.entra_group_members: graph</c>; by default as the agent's Azure identity.</param>
+    /// <param name="azureOf">Each Azure server's log files, by its name, in place of <paramref name="azure"/>.</param>
+    /// <param name="logAnalyticsOf">Each Azure server's rows, by its name, in place of <paramref name="logAnalytics"/>.</param>
     public PgSource(EndpointConfig endpoint, IRdsLogs? rds = null, Func<DateTime>? utcNow = null, IAzureLogFiles? azure = null,
         HttpClient? http = null, IAzureLogQuery? logAnalytics = null, Azure.Core.TokenCredential? entraCredential = null,
-        IEntraGraph? graph = null)
+        IEntraGraph? graph = null, Func<string, IAzureLogFiles>? azureOf = null, Func<string, IAzureLogQuery>? logAnalyticsOf = null)
     {
         _endpoint = endpoint;
         _catalog = new PgCatalog(endpoint, entraCredential);
@@ -104,17 +110,22 @@ public sealed class PgSource : IEngineSource
         }
         else if (source == PostgresEngine.LogSourceAzureFiles)
         {
-            var server = endpoint.Options["azure_server"];
-            _instances = new[] { new PgInstance(server, endpoint.Host, "primary") };
-            _azure = azure ?? new ArmAzureLogFiles(http ?? new HttpClient(), endpoint.Options["azure_subscription"],
-                endpoint.Options["azure_resource_group"], server);
+            _instances = PostgresEngine.AzureInstances(endpoint, out _);
+            var client = http ?? new HttpClient();
+            var credential = new Lazy<Azure.Core.TokenCredential>(ArmAzureLogFiles.Credential);
+            _azure = _instances.ToDictionary(i => i.Id, i => i.Role == "primary" && azure != null ? azure
+                : azureOf?.Invoke(i.Id) ?? new ArmAzureLogFiles(client, endpoint.Options["azure_subscription"],
+                    endpoint.Options["azure_resource_group"], i.Id, credential.Value), StringComparer.Ordinal);
         }
         else if (source == PostgresEngine.LogSourceAzureLogAnalytics)
         {
-            var server = endpoint.Options["azure_server"];
-            _instances = new[] { new PgInstance(server, endpoint.Host, "primary") };
-            _logAnalytics = logAnalytics ?? new ArmLogAnalyticsQuery(http ?? new HttpClient(), endpoint.Options["azure_subscription"],
-                endpoint.Options["azure_resource_group"], server, endpoint.Options.GetValueOrDefault("azure_workspace_id"));
+            _instances = PostgresEngine.AzureInstances(endpoint, out _);
+            var client = http ?? new HttpClient();
+            var credential = new Lazy<Azure.Core.TokenCredential>(ArmAzureLogFiles.Credential);
+            _logAnalytics = _instances.ToDictionary(i => i.Id, i => i.Role == "primary" && logAnalytics != null ? logAnalytics
+                : logAnalyticsOf?.Invoke(i.Id) ?? new ArmLogAnalyticsQuery(client, endpoint.Options["azure_subscription"],
+                    endpoint.Options["azure_resource_group"], i.Id, endpoint.Options.GetValueOrDefault("azure_workspace_id"),
+                    credential.Value), StringComparer.Ordinal);
             _givenTable = endpoint.Options.GetValueOrDefault("azure_log_table");
         }
         else
@@ -176,6 +187,10 @@ public sealed class PgSource : IEngineSource
                 var replicas = aurora && !mayCallAurora ? 0L
                     : Convert.ToInt64(await ScalarAsync(conn, aurora ? PgSql.AuroraReplicas : PgSql.StreamingReplicas, ct, pinned: aurora) ?? 0L);
                 checks.Add(PgProbeChecks.Replicas(replicas, _instances.Count - 1));
+            }
+            else if (caps.Platform == PgPlatform.Azure)
+            {
+                checks.Add(PgProbeChecks.AzureReplicas(await StreamingAsync(conn, ct), _instances.Count - 1));
             }
         }
         if (_instances.Count > 1)
@@ -296,6 +311,8 @@ public sealed class PgSource : IEngineSource
     private async Task LogAsync(AgentTask task, RowWriter rows, CancellationToken ct)
     {
         var callsPerSecond = _utcNow() - FromMicros(task.EndMicros) > CatchUp ? CatchUpCallsPerSecond : LiveCallsPerSecond;
+        // An Azure replica's log holds a copy of the primary's from before the replica was made (AzurePrimaryCopy).
+        var copy = (_azure != null || _logAnalytics != null) && _instances.Count > 1 ? new AzurePrimaryCopy() : null;
         foreach (var instance in _instances)
         {
             if (_rds != null)
@@ -308,17 +325,17 @@ public sealed class PgSource : IEngineSource
             }
             else if (_azure != null)
             {
-                await AzureWindowAsync(task, instance, rows, callsPerSecond, ct);
+                await AzureWindowAsync(task, instance, rows, callsPerSecond, copy, ct);
             }
             else if (_logAnalytics != null)
             {
-                await LogAnalyticsWindowAsync(task, instance, rows, ct);
+                await LogAnalyticsWindowAsync(task, instance, rows, copy, ct);
             }
             else
             {
                 var directory = new PgLogDirectory(_logDirectory!);
                 var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
-                    _english, _collectorOff ? 0 : _rotationMinutes, _prefix, _sessions, directory);
+                    _english, _collectorOff ? 0 : _rotationMinutes, _prefix, SessionsOf(instance), directory);
                 await window.ReadAsync(directory, ct);
                 window.WriteCounts();
             }
@@ -337,23 +354,29 @@ public sealed class PgSource : IEngineSource
     /// waits until a line past its end is there (or <see cref="AzureSettled"/> has gone by: an idle server writes nothing
     /// to wait for).
     /// </summary>
-    private async Task AzureWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, double callsPerSecond, CancellationToken ct)
+    private async Task AzureWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, double callsPerSecond, AzurePrimaryCopy? copy,
+        CancellationToken ct)
     {
         if (_prefix == null)
         {
             Prefix(AzureDefaultPrefix);
         }
-        var reader = new AzureLogReader(_azure!, callsPerSecond);
+        var reader = new AzureLogReader(_azure![instance.Id], callsPerSecond);
         var recent = _utcNow() - FromMicros(task.EndMicros) < AzureSettled;
         if (recent && !await reader.WrittenPastAsync(task.EndMicros + PgWindowReader.StopMarginMicros, _prefix!.TimeOf, ct))
         {
-            throw new SourceException("Azure has not written the whole window to the server's log files yet") { NotYetPublished = true };
+            throw new SourceException($"Azure has not written the whole window to {instance.Id}'s log files yet") { NotYetPublished = true };
         }
+        var log = Copied(reader, instance, copy);
         var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
-            _english, _rotationMinutes, _prefix, _sessions, reader, azureFile: true);
-        await window.ReadAsync(reader, ct);
+            _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
+        await window.ReadAsync(log, ct);
         window.WriteCounts();
     }
+
+    /// <summary>The primary's log, remembered; a replica's, without the primary's lines; any other as it is.</summary>
+    private IAzureLog Copied(IAzureLog log, PgInstance instance, AzurePrimaryCopy? copy) => copy == null ? log
+        : instance.Role == "primary" ? copy.Recording(log, _prefix!.TimeOf) : copy.Without(log, _prefix!.TimeOf);
 
     /// <summary>
     /// A window older than this needs only some row of the server after it: every row of the window has arrived by then.
@@ -376,62 +399,75 @@ public sealed class PgSource : IEngineSource
     ///    minute, so none means the server is stopped or nothing sends its log there any more (a diagnostic setting
     ///    removed or changed). The window fails and says so, while the download still holds those days.
     /// </remarks>
-    private async Task LogAnalyticsWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, CancellationToken ct)
+    private async Task LogAnalyticsWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, AzurePrimaryCopy? copy, CancellationToken ct)
     {
         if (_prefix == null)
         {
             Prefix(AzureDefaultPrefix);
         }
-        var target = _logTarget ?? (await LogTargetAsync(ct)).Target;
-        var reader = new AzureLogAnalyticsReader(_logAnalytics!, target);
+        var target = _logTargets.TryGetValue(instance.Id, out var known) ? known : (await LogTargetAsync(instance, ct)).Target;
+        var reader = new AzureLogAnalyticsReader(_logAnalytics![instance.Id], target);
         var recent = _utcNow() - FromMicros(task.EndMicros) < LogAnalyticsSettled;
         if (!await reader.WrittenPastAsync(task.EndMicros + (recent ? LogAnalyticsArrivalMicros : 0), ct))
         {
             throw recent
-                ? new SourceException("Log Analytics has not received the whole window yet") { NotYetPublished = true }
+                ? new SourceException($"Log Analytics has not received the whole window of {instance.Id} yet") { NotYetPublished = true }
                 : new SourceException($"Log Analytics has no row of {instance.Id} in {target.Table} after the window: the server is stopped, "
                     + "or nothing sends its PostgreSQLLogs there any more (check its diagnostic setting). The server log download keeps "
                     + "the last logfiles.retention_days");
         }
+        var log = Copied(reader, instance, copy);
         var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
-            _english, _rotationMinutes, _prefix, _sessions, reader, azureFile: true);
-        await window.ReadAsync(reader, ct);
+            _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
+        await window.ReadAsync(log, ct);
         window.WriteCounts();
     }
 
     /// <summary>
-    /// The server's rows in Log Analytics: which table and workspace hold them (<see cref="LogTargetOf"/>), how many came
+    /// Each server's rows in Log Analytics: which table and workspace hold them (<see cref="LogTargetOf"/>), how many came
     /// in the last day, the newest and the oldest. A workspace keeps them for its retention.
     /// </summary>
     private async Task<(List<PostgresInstance>, List<PostgresCheck>, string)> LogAnalyticsAsync(CancellationToken ct)
     {
-        var report = new PostgresInstance { Id = _instances[0].Id, Role = "primary" };
+        var instances = new List<PostgresInstance>();
         var checks = new List<PostgresCheck>();
-        try
+        foreach (var instance in _instances)
         {
-            var (target, tables) = await LogTargetAsync(ct);
-            var inTable = tables.Where(r => r.Table == target.Table && r.Rows > 0).ToList();
-            var read = inTable.Where(r => target.Workspace == null || r.Workspace == target.Workspace).ToList();
-            var rows = read.Sum(r => r.Rows);
-            report.OldestLogMicros = rows > 0 ? await _logAnalytics!.OldestMicrosAsync(target, ct) ?? 0 : 0;
-            checks.Add(PgProbeChecks.AzureLogAnalytics(report.Id, target, rows, report.OldestLogMicros,
-                read.Select(r => r.NewestMicros ?? 0).DefaultIfEmpty(0).Max(), (_utcNow() - DateTime.UnixEpoch).Ticks / 10,
-                tables.Where(r => r.Table != target.Table && r.Rows > 0).Select(r => r.Table).Distinct().ToList(),
-                inTable.Select(r => r.Workspace).Distinct().ToList()));
+            var report = new PostgresInstance { Id = instance.Id, Role = instance.Role };
+            instances.Add(report);
+            try
+            {
+                var (target, tables) = await LogTargetAsync(instance, ct);
+                var inTable = tables.Where(r => r.Table == target.Table && r.Rows > 0).ToList();
+                var read = inTable.Where(r => target.Workspace == null || r.Workspace == target.Workspace).ToList();
+                var rows = read.Sum(r => r.Rows);
+                report.OldestLogMicros = rows > 0 ? await _logAnalytics![instance.Id].OldestMicrosAsync(target, ct) ?? 0 : 0;
+                checks.Add(PgProbeChecks.AzureLogAnalytics(report.Id, target, rows, report.OldestLogMicros,
+                    read.Select(r => r.NewestMicros ?? 0).DefaultIfEmpty(0).Max(), (_utcNow() - DateTime.UnixEpoch).Ticks / 10,
+                    tables.Where(r => r.Table != target.Table && r.Rows > 0).Select(r => r.Table).Distinct().ToList(),
+                    inTable.Select(r => r.Workspace).Distinct().ToList()));
+            }
+            catch (SourceException ex)
+            {
+                checks.Add(new PostgresCheck { Name = "log_analytics", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
+            }
         }
-        catch (SourceException ex)
-        {
-            checks.Add(new PostgresCheck { Name = "log_analytics", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
-        }
-        return (new List<PostgresInstance> { report }, checks, "stderr");
+        return (instances, checks, "stderr");
     }
 
-    /// <summary>Finds where the server's rows are (<see cref="LogTargetOf"/>) and keeps it for the windows.</summary>
-    private async Task<(AzureLogTarget Target, IReadOnlyList<AzureLogTableRows> Tables)> LogTargetAsync(CancellationToken ct)
+    /// <summary>The probe's report of each Azure server's log, without signing in to the server: for tests.</summary>
+    internal async Task<(List<PostgresInstance> Instances, List<PostgresCheck> Checks)> AzureLogReportAsync(CancellationToken ct)
     {
-        var tables = await _logAnalytics!.TablesAsync(ct);
+        var (instances, checks, _) = _azure != null ? await AzureLogsAsync(ct) : await LogAnalyticsAsync(ct);
+        return (instances, checks);
+    }
+
+    /// <summary>Finds where a server's rows are (<see cref="LogTargetOf"/>) and keeps it for the windows.</summary>
+    private async Task<(AzureLogTarget Target, IReadOnlyList<AzureLogTableRows> Tables)> LogTargetAsync(PgInstance instance, CancellationToken ct)
+    {
+        var tables = await _logAnalytics![instance.Id].TablesAsync(ct);
         var target = LogTargetOf(tables, _givenTable);
-        _logTarget = target;
+        _logTargets[instance.Id] = target;
         return (target, tables);
     }
 
@@ -449,24 +485,29 @@ public sealed class PgSource : IEngineSource
         return new AzureLogTarget(table, workspaces.Count > 1 ? workspaces[0].Workspace : null);
     }
 
-    /// <summary>The server's log files on Azure: how many, and the oldest; Azure keeps them for <c>logfiles.retention_days</c>.</summary>
+    /// <summary>Each server's log files on Azure: how many, and the oldest; Azure keeps them for <c>logfiles.retention_days</c>.</summary>
     private async Task<(List<PostgresInstance>, List<PostgresCheck>, string)> AzureLogsAsync(CancellationToken ct)
     {
-        var report = new PostgresInstance { Id = _instances[0].Id, Role = "primary" };
+        var instances = new List<PostgresInstance>();
         var checks = new List<PostgresCheck>();
-        try
+        foreach (var instance in _instances)
         {
-            var files = await new AzureLogReader(_azure!, LiveCallsPerSecond).FilesAsync(ct);
-            var starts = files.Select(f => f.StartMicros).OfType<long>().OrderBy(t => t).ToList();
-            report.OldestLogMicros = starts.FirstOrDefault();
-            report.LogFileMinutes = PgProbeChecks.FileMinutes(starts);
-            checks.Add(PgProbeChecks.AzureLogFiles(report.Id, files.Count, report.OldestLogMicros));
+            var report = new PostgresInstance { Id = instance.Id, Role = instance.Role };
+            instances.Add(report);
+            try
+            {
+                var files = await new AzureLogReader(_azure![instance.Id], LiveCallsPerSecond).FilesAsync(ct);
+                var starts = files.Select(f => f.StartMicros).OfType<long>().OrderBy(t => t).ToList();
+                report.OldestLogMicros = starts.FirstOrDefault();
+                report.LogFileMinutes = PgProbeChecks.FileMinutes(starts);
+                checks.Add(PgProbeChecks.AzureLogFiles(report.Id, files.Count, report.OldestLogMicros));
+            }
+            catch (SourceException ex)
+            {
+                checks.Add(new PostgresCheck { Name = "log_files", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
+            }
         }
-        catch (SourceException ex)
-        {
-            checks.Add(new PostgresCheck { Name = "log_files", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
-        }
-        return (new List<PostgresInstance> { report }, checks, "stderr");
+        return (instances, checks, "stderr");
     }
 
     /// <summary>The prefix the newest probe read: a new one gets a parser, and sessions, of its own.</summary>
@@ -477,7 +518,22 @@ public sealed class PgSource : IEngineSource
             return;
         }
         _prefix = PgLineFormat.Of(prefix);
-        _sessions = _prefix.HasUser ? null : new PgSessionMap(_prefix);
+        _sessions = _prefix.HasUser ? null : new Dictionary<string, PgSessionMap>(StringComparer.Ordinal);
+    }
+
+    /// <summary>A server's sessions (<see cref="_sessions"/>); null while the prefix names the user.</summary>
+    private PgSessionMap? SessionsOf(PgInstance instance)
+    {
+        if (_sessions == null || _prefix == null)
+        {
+            return null;
+        }
+        if (!_sessions.TryGetValue(instance.Id, out var map))
+        {
+            map = new PgSessionMap(_prefix);
+            _sessions[instance.Id] = map;
+        }
+        return map;
     }
 
     private async Task<(List<PostgresInstance>, List<PostgresCheck>, string)> RdsLogsAsync(CancellationToken ct)
@@ -684,6 +740,26 @@ public sealed class PgSource : IEngineSource
         var value = await cmd.ExecuteScalarAsync(ct);
         await tx.CommitAsync(ct);
         return value is DBNull ? null : value;
+    }
+
+    /// <summary>Each connection streaming from the server (<see cref="PgSql.StreamingConnections"/>); none when it cannot be read.</summary>
+    private static async Task<IReadOnlyList<string>> StreamingAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        var rows = new List<string>();
+        try
+        {
+            await using var cmd = new NpgsqlCommand(PgSql.StreamingConnections, conn);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                rows.Add(reader.GetString(0));
+            }
+        }
+        catch (PostgresException)
+        {
+            return Array.Empty<string>();
+        }
+        return rows;
     }
 
     private static async Task<(int, string)> ScalarPairAsync(NpgsqlConnection conn, string sql, CancellationToken ct)
