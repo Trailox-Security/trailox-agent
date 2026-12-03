@@ -416,6 +416,9 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   `options.azure_server` (the server's name, the first label of its host). With `azure_log_analytics`: the same
   three, and if needed `options.azure_workspace_id` (query that workspace, not the server's own rows) and
   `options.azure_log_table` (`PGSQLServerLogs` or `AzureDiagnostics`; by default the one that holds the server's rows).
+  With either Azure source, from 1.25.0, `options.instances` = the primary's `azure_server` first, then each read
+  replica's server name, each `name` or `name=host` (the replica's host is the primary's with its name as the first
+  label, unless given); see Azure read replicas below.
   With `file`: `options.log_directory` = where the log directory is mounted in the container. `options.database`
   = where the agent signs in for the counters (default `postgres`).
 - **Amazon RDS and Aurora:** in a custom parameter group, `log_connections`, `log_disconnections`,
@@ -465,6 +468,29 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   (or Log Analytics Reader): it reads that table only, but every server's rows in it, and with `AzureDiagnostics`, the
   table every resource's legacy diagnostics share, every resource's. ⚠ Azure leaves out of both its sources
   a record longer than about 64 KB: a 70,000-character DDL statement was in neither, a 10,000-character one in both.
+- **Azure read replicas** (from 1.25.0): a read replica is a server of its own, with its own address and its own log.
+  The reads, sign-ins and schema changes clients make on it, through its own name or a virtual endpoint's `.reader.`
+  address, are written to the replica's log only, so a source of the primary alone does not see them. List each replica
+  in `options.instances` after the primary (`az postgres flexible-server replica list -g <group> -n <primary> --query
+  "[].name"` names them): the agent reads each one's log as it reads the primary's, signs in to each for the counters,
+  settings and statement texts, and ships its rows under the replica's name, within the same source, so a role known
+  on the primary is known on the replica. For each replica (measured on PostgreSQL 17):
+  - nothing to run in SQL: the role, its grants and limits, its Microsoft Entra mapping, every role's settings
+    (`pgaudit.log` on a role included) and the extensions are the primary's, by replication, and the replica refuses
+    the setup's statements (read-only);
+  - its server parameters are the primary's when it is made, but a parameter changed on the primary later is not
+    copied: set `pg_stat_statements.track`, pgaudit and `log_statement` on each replica as on the primary. Microsoft
+    Entra authentication with the primary's Entra admins is copied too (it reads Disabled for the first minutes after
+    the replica is created);
+  - not copied: its firewall rules (allow the agent's address on the replica too) and its diagnostic settings (with
+    `azure_log_analytics`, give the replica a diagnostic setting of its own for `PostgreSQLLogs`: it sends the lines
+    written from when it starts, about 20 minutes after it is made, and none from before); and the agent's
+    Azure identity needs its log role on the replica too (the same custom role, at the replica's scope);
+  - ⚠ a new replica's log download also lists a copy of the primary's log of the hour it was made, up to the moment it
+    was made (a file of the same name as the replica's own): the agent skips a replica's line that the primary wrote in
+    the same window, so that stretch ships once, as the primary's.
+
+  Azure's high-availability standby serves no client and is never listed: it is not a read replica.
 - **Microsoft Entra sign-in on Azure** (from 1.23.0), for a server whose authentication is "Microsoft Entra
   authentication only", or "PostgreSQL and Microsoft Entra authentication": `options.azure_sign_in: entra`, with
   `log_source` `azure_files` or `azure_log_analytics`, and no `password_env` or `password_file`. The agent signs in as
@@ -525,7 +551,9 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   `logging`, `lc_messages` (the agent reads English log messages), `log_timezone`
   (UTC), `logging_collector` (self-managed, when no log file is found), `pg_stat_statements` (created, and
   `pg_stat_statements.track` not `none`), `log_error_verbosity` (where pgaudit is loaded, or on Azure with a prefix that writes `%u`: not `terse`), `instances`
-  (each replica answers), `replicas`, `log_files`, `log_analytics` (the server's rows in the last day) and
+  (each replica answers), `replicas` (every replica streaming from the primary is listed; on Azure from 1.25.0, every
+  read replica, and never the high-availability standby, whose two connections also stream), `log_files`,
+  `log_analytics` (the server's rows in the last day; one of each per server listed) and
   `log_line_prefix` (the prefix, which of `%u`, `%c` and `%p` it
   lacks, and how a line's user is found), each `ok`, `warn` or `fail` with what to change.
 - **A rejected password:** the agent stops signing in to that source, for its probe and its tasks, until it

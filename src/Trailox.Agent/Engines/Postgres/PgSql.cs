@@ -95,6 +95,13 @@ public static class PgSql
     /// <summary>Replicas that stream from this server. Aurora's readers do not stream and show here as none.</summary>
     public const string StreamingReplicas = "SELECT count(*) FROM pg_stat_replication";
 
+    /// <summary>
+    /// The name of each connection that streams from this server: on Azure (1.25.0) the agent counts the
+    /// read replicas among them by Azure's own name for one (<see cref="PgProbeChecks.AzureReadReplicaPrefix"/>), and
+    /// not the high-availability standby's (<see cref="PgProbeChecks.AzureReplicas"/>).
+    /// </summary>
+    public const string StreamingConnections = "SELECT coalesce(application_name, '') FROM pg_stat_replication";
+
     public const string AuroraReplicas = "SELECT count(*) - 1 FROM aurora_replica_status()";
 
     /// <summary>

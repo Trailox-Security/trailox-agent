@@ -1097,6 +1097,22 @@ primary's host is its own RDS instance endpoint (`<primary id>.<hash>.<region>.r
 host (an address, a CNAME, an Aurora cluster endpoint) each replica must be `id=host`, or the endpoint is
 invalid.
 
+**Azure instances** (from 1.25.0, `options.instances` with `azure_files` or `azure_log_analytics`): the primary's
+`azure_server` first, then each read replica's flexible server name, each `name` or `name=host`. A replica given as
+`name` alone gets the primary's host with its first label replaced (`orders-r1.postgres.database.azure.com`), only
+when `host` begins with `<azure_server>.`; otherwise each replica must be `name=host`. With `azure_sign_in: entra`
+every replica's host must be its own Azure name (`<name>.postgres.database.azure.com`), as the primary's. Without
+`instances` the source is its `azure_server` alone, as before. Each server's log is read through its own resource
+(`flexibleServers/{name}/logFiles`, or its own rows in Log Analytics, `_ResourceId` the replica's), each window reads
+every server in order, primary first, and each server's rows carry its name in `instance`. A line's session (`%c`) is
+followed within its own server's log only. A replica's line whose text the primary wrote in the same window is not
+shipped: a new replica's log download holds a copy of the primary's log up to the replica's creation
+(measured). The probe reports `instances` and a `log_files` or `log_analytics` check for each server. The `replicas`
+check counts the connections in `pg_stat_replication` whose `application_name` starts `azure_asyncreplica_` (Azure's
+name for a read replica's) against the replicas listed; the high-availability standby's two connections
+(`azure_standby_<id>_standby` and `<server>-<suffix>`, `quorum` in `synchronous_standby_names`) and any logical
+replication are not counted.
+
 ## 6g. Oracle (engine `oracle`, from 1.16.0)
 
 Oracle 19c and later: Amazon RDS for Oracle and self-managed servers, one endpoint for each PDB or non-CDB. The agent
