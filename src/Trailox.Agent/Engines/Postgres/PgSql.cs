@@ -215,11 +215,50 @@ public static class PgSql
                          FROM pg_auth_members m JOIN pg_roles b ON b.oid = m.roleid WHERE m.member = r.oid), '') AS member_of
         """;
 
+    /// <summary>The options of a role's memberships (<see cref="MembershipOptions"/>), in the form of <c>member_of</c>.</summary>
+    private const string MembershipOptionColumns = """
+        coalesce(o.admin_of, '') AS admin_of, coalesce(o.noinherit_of, '') AS noinherit_of,
+               coalesce(o.noset_of, '') AS noset_of
+        """;
+
+    /// <summary>
+    /// The options of each membership a role holds, as three lists of role names in the form of <c>member_of</c> (sorted,
+    /// comma-separated, <c>''</c> for none): <c>admin_of</c>, the roles it holds WITH ADMIN OPTION (it can grant them to
+    /// others); <c>noinherit_of</c>, the roles it holds without INHERIT (their privileges do not pass to it);
+    /// <c>noset_of</c>, the roles it holds without SET (it cannot SET ROLE to them).
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>From 16 a membership can be granted once per grantor, each with its own options. A role is in a list only when
+    ///   no grant of it says otherwise: ADMIN when any grant has it, INHERIT or SET missing when no grant has it.</item>
+    /// <item>🔴 ONE TEXT FOR EVERY VERSION. <c>inherit_option</c> and <c>set_option</c> exist from 16 only, so they are read
+    ///   from <c>to_jsonb(m)</c>, where a column the server does not have is null, never as columns. Before 16 a
+    ///   membership's INHERIT is the member's own <c>rolinherit</c>, and SET is always allowed.</item>
+    /// <item>From 16 a role made by a CREATEROLE role is granted to its maker WITH ADMIN OPTION and, unless
+    ///   <c>createrole_self_grant</c> says otherwise, without INHERIT or SET: such a role is in all three lists.</item>
+    /// </list>
+    /// </remarks>
+    private const string MembershipOptions = """
+        LEFT JOIN LATERAL (
+            SELECT string_agg(b.rolname, ',' ORDER BY b.rolname) FILTER (WHERE x.adm) AS admin_of,
+                   string_agg(b.rolname, ',' ORDER BY b.rolname) FILTER (WHERE NOT x.inh) AS noinherit_of,
+                   string_agg(b.rolname, ',' ORDER BY b.rolname) FILTER (WHERE NOT x.sets) AS noset_of
+            FROM (SELECT m.roleid, bool_or(m.admin_option) AS adm,
+                         bool_or(coalesce((to_jsonb(m) ->> 'inherit_option')::boolean, r.rolinherit)) AS inh,
+                         bool_or(coalesce((to_jsonb(m) ->> 'set_option')::boolean, true)) AS sets
+                  FROM pg_auth_members m
+                  WHERE m.member = r.oid
+                  GROUP BY m.roleid) x
+            JOIN pg_roles b ON b.oid = x.roleid
+        ) o ON true
+        """;
+
     /// <summary>
     /// Roles, and the roles each one is a member of, less the platform's own ($1, <see cref="PgPlatform.Users"/>: Azure's
     /// <c>azuresu</c>). Roles belong to the server, not to a database. From 16 a membership can be granted once per
     /// grantor, so the names are distinct. Each role also carries what Azure's Microsoft Entra label says of it
-    /// (<see cref="EntraLabel"/>); a role with no such label, as on every other server, gets <c>''</c> and false.
+    /// (<see cref="EntraLabel"/>); a role with no such label, as on every other server, gets <c>''</c> and false. Last come
+    /// the options of its memberships (<see cref="MembershipOptions"/>).
     /// </summary>
     public const string Users = $$"""
         SELECT {{RoleColumns}},
@@ -231,9 +270,11 @@ public static class PgSql
                {{EntraObjectId}} AS entra_object_id,
                coalesce('admin' = ANY(e.tokens), false) AS entra_admin,
                coalesce('mfa' = ANY(e.tokens), false) AS entra_mfa,
-               coalesce('extensionmanaged' = ANY(e.tokens), false) AS entra_synced
+               coalesce('extensionmanaged' = ANY(e.tokens), false) AS entra_synced,
+               {{MembershipOptionColumns}}
         FROM pg_roles r
         {{EntraLabel}}
+        {{MembershipOptions}}
         WHERE r.rolname <> ALL($1::text[])
         ORDER BY r.rolname
         """;
@@ -263,8 +304,10 @@ public static class PgSql
     /// </summary>
     public const string UsersWithoutLabels = $"""
         SELECT {RoleColumns},
-               '' AS entra_type, '' AS entra_object_id, false AS entra_admin, false AS entra_mfa, false AS entra_synced
+               '' AS entra_type, '' AS entra_object_id, false AS entra_admin, false AS entra_mfa, false AS entra_synced,
+               {MembershipOptionColumns}
         FROM pg_roles r
+        {MembershipOptions}
         WHERE r.rolname <> ALL($1::text[])
         ORDER BY r.rolname
         """;
@@ -302,19 +345,23 @@ public static class PgSql
     // aclexplode's grantee 0 is PUBLIC, which regrole would print as '-'.
     private const string Grantee = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END";
 
-    /// <summary>Privileges granted on relations, schemas and the database itself.</summary>
+    /// <summary>
+    /// Privileges granted on relations, schemas and the database itself, one row per grantor; <c>is_grantable</c> is true
+    /// for a privilege given WITH GRANT OPTION. An owner's own grant options are implicit and never stored, so its entries
+    /// read false although it can grant.
+    /// </summary>
     public const string Grants = $"""
         SELECT 'table' AS object_kind, n.nspname AS schema_name, c.relname AS object_name,
-               {Grantee} AS grantee, a.privilege_type
+               {Grantee} AS grantee, a.privilege_type, a.is_grantable
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, LATERAL aclexplode(c.relacl) a
         WHERE c.relacl IS NOT NULL AND {UserRelations}
         UNION ALL
-        SELECT 'schema', n.nspname, n.nspname, {Grantee}, a.privilege_type
+        SELECT 'schema', n.nspname, n.nspname, {Grantee}, a.privilege_type, a.is_grantable
         FROM pg_namespace n, LATERAL aclexplode(n.nspacl) a
         WHERE n.nspacl IS NOT NULL AND n.nspname NOT IN ('pg_catalog', 'information_schema')
           AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
         UNION ALL
-        SELECT 'database', '', d.datname, {Grantee}, a.privilege_type
+        SELECT 'database', '', d.datname, {Grantee}, a.privilege_type, a.is_grantable
         FROM pg_database d, LATERAL aclexplode(d.datacl) a
         WHERE d.datacl IS NOT NULL AND d.datname = current_database()
         LIMIT $1

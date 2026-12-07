@@ -128,7 +128,7 @@ public class PgSourceTests
     [Theory]
     [InlineData(ProtocolInfo.Streams.CatalogTables, "kind", "schema_name,table_name,kind,row_estimate,approx_bytes,owner,snapshot_date,database")]
     [InlineData(ProtocolInfo.Streams.CatalogColumns, "data_type", "schema_name,table_name,position,column_name,data_type,snapshot_date,database")]
-    [InlineData(ProtocolInfo.Streams.CatalogGrants, "object_kind", "object_kind,schema_name,object_name,grantee,privilege_type,snapshot_date,database")]
+    [InlineData(ProtocolInfo.Streams.CatalogGrants, "object_kind", "object_kind,schema_name,object_name,grantee,privilege_type,is_grantable,snapshot_date,database")]
     public void A_cut_catalog_ends_with_a_full_row_of_its_stream(string stream, string kindColumn, string columns)
     {
         var buffer = new System.Buffers.ArrayBufferWriter<byte>();
