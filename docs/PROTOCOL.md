@@ -979,8 +979,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 | `pg_stat_snapshot` | an entry of `pg_stat_statements`, per instance, taken when the task runs | `userid`, `user_name`, `dbid`, `database`, `queryid`, `toplevel`, `calls`, `rows`, `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `temp_blks_written`, `dealloc`, `stats_reset`, `instance`, `taken_at` |
 | `catalog_tables` | a table or view, per database | `schema_name`, `table_name`, `kind`, `row_estimate`, `approx_bytes`, `owner`, `snapshot_date`, `database` |
 | `catalog_columns` | a column, per database | `schema_name`, `table_name`, `position`, `column_name`, `data_type`, `snapshot_date`, `database` |
-| `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, from 1.24.0 `entra_type`, `entra_object_id`, `entra_admin`, `entra_mfa`, `entra_synced`, then `snapshot_date` |
-| `catalog_grants` | a privilege on a table, a schema or the database, per database | `object_kind`, `schema_name`, `object_name`, `grantee`, `privilege_type`, `snapshot_date`, `database` |
+| `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, from 1.24.0 `entra_type`, `entra_object_id`, `entra_admin`, `entra_mfa`, `entra_synced`, from 1.26.0 `admin_of`, `noinherit_of`, `noset_of`, then `snapshot_date` |
+| `catalog_grants` | a privilege on a table, a schema or the database, per database and grantor | `object_kind`, `schema_name`, `object_name`, `grantee`, `privilege_type`, from 1.26.0 `is_grantable`, then `snapshot_date`, `database` |
 | `catalog_settings` | a logging setting, per instance; from 1.24.0 also `pgaadauth.enable_group_sync` | `name`, `setting`, `instance`, `snapshot_date` |
 | `catalog_statement_text` | a statement's text, per instance; none with `storeRawQueryText: false` | `queryid`, `query`, `instance`, `snapshot_date` |
 | `catalog_entra_group_members` | from 1.24.0, with `options.entra_group_members: graph`: a member of one of the server's Microsoft Entra groups, and one status row per group | `group_role`, `group_object_id`, `member_object_id`, `member_type`, `member_display_name`, `member_upn`, `snapshot_date` |
@@ -1043,6 +1043,15 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   `pg_shseclabel` cannot be read (SELECT revoked from PUBLIC) ships every role with the empty values. `catalog_settings`
   ships `pgaadauth.enable_group_sync` by that name only: Azure's other `pgaadauth.` settings hold the tenant id and
   Azure's endpoints.
+- Grant options (from 1.26.0): `catalog_grants`' `is_grantable` is true for a privilege given WITH GRANT OPTION. An
+  owner's own grant options are implicit in PostgreSQL and never stored, so an owner's entries read false although it
+  can grant. `catalog_users` lists the options of each role's memberships in `member_of`'s form (sorted, comma-separated,
+  `''` for none): `admin_of`, the roles it holds WITH ADMIN OPTION; `noinherit_of`, those it holds without INHERIT;
+  `noset_of`, those it holds without SET. From 16 one membership can be granted by several grantors: ADMIN counts when
+  any grant has it, and INHERIT or SET is missing only when no grant has it. Before 16, INHERIT is the member's own
+  `rolinherit` and SET is always allowed, so `noset_of` is `''`. From 16 a role made by a CREATEROLE role is held by its
+  maker WITH ADMIN OPTION and, unless `createrole_self_grant` says otherwise, without INHERIT or SET: it is in all three
+  lists. An older agent sends none of these columns.
 - `catalog_entra_group_members` (from 1.24.0): every column is a string, `''` where Microsoft Graph gives none or
   null. `group_role` is the group's role, `group_object_id` its `entra_object_id`. Members are transitive, as Graph
   gives them: a nested group is a row of its own (`member_type` `group`) and its members are rows of the top group.

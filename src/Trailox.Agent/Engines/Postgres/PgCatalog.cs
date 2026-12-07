@@ -595,6 +595,7 @@ public sealed class PgCatalog
                 w.WriteString("object_name"u8, "");
                 w.WriteString("grantee"u8, "");
                 w.WriteString("privilege_type"u8, "");
+                w.WriteBoolean("is_grantable"u8, false);
                 break;
         }
         w.WriteString("snapshot_date"u8, snapshotDate);
