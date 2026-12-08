@@ -339,6 +339,9 @@ sent as one JSON object keyed by the result's column names.
 | `catalog_service_principals` | the workspace's service principal directory (from 1.6.0; see below) | | yes |
 | `catalog_other_grants` | catalog privileges and the owners of catalogs, schemata and tables (from 1.20.0) | | yes |
 | `catalog_directory` | the grant read: who reaches each table through a group (from 1.20.0; see below) | | yes |
+| `cluster_audit` | `system.access.audit`: commands, credentials, Predictive Optimization (from 1.27.0; see below) | `event_time` | |
+| `cluster_lineage_tables` | `system.access.table_lineage` rows with no statement (from 1.27.0) | `event_time` | |
+| `cluster_lineage_columns` | `system.access.column_lineage` rows with no statement (from 1.27.0) | `event_time` | |
 
 `excludedDatabases` lists Unity Catalog catalogs; `system`, `samples` and `__databricks_internal`
 are always excluded from the catalog streams. When the probe finds statement text masked as
@@ -352,12 +355,23 @@ SELECT count(*) AS sampled, sum(CASE WHEN statement_text = '<REDACTED>' THEN 1 E
 SELECT count(*) FROM system.access.audit WHERE event_time > current_timestamp() - INTERVAL 24 HOURS AND service_name = 'accounts'
 SELECT COALESCE(min(unix_micros(end_time)), 0) FROM system.query.history
 SELECT COALESCE(min(unix_micros(event_time)), 0) FROM system.access.audit WHERE service_name = 'accounts'
+SELECT COALESCE(min(unix_micros(event_time)), 0) FROM system.access.audit
+  WHERE (service_name IN ('notebook', 'jobs') AND action_name = 'runCommand')
+     OR (service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))
 
 -- streams (window bound = timestamp_micros(<n>L))
 SELECT * [EXCEPT (statement_text)] FROM system.query.history WHERE end_time > <start> AND end_time <= <end>
 SELECT * FROM system.access.table_lineage WHERE event_time > <start> AND event_time <= <end> AND statement_id IS NOT NULL
 SELECT * FROM system.access.column_lineage WHERE event_time > <start> AND event_time <= <end> AND statement_id IS NOT NULL
 SELECT * FROM system.access.audit WHERE event_time > <start> AND event_time <= <end> AND service_name = 'accounts'
+SELECT * EXCEPT (request_params), <request_params, see below> AS request_params FROM system.access.audit
+  WHERE event_time > <start> AND event_time <= <end>
+    AND ((service_name IN ('notebook', 'jobs') AND action_name = 'runCommand')
+      OR (service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))
+      OR (identity_metadata.run_as_display_name = 'Predictive Optimization Service Principal'
+          OR identity_metadata.run_by_display_name = 'Predictive Optimization Service Principal'))
+SELECT * FROM system.access.table_lineage WHERE event_time > <start> AND event_time <= <end> AND statement_id IS NULL
+SELECT * FROM system.access.column_lineage WHERE event_time > <start> AND event_time <= <end> AND statement_id IS NULL
 
 -- catalog (daily)
 SELECT current_date() AS snapshot_date, * FROM system.information_schema.tables WHERE table_catalog NOT IN (<excluded>)
@@ -367,6 +381,41 @@ SELECT current_date() AS snapshot_date, * FROM system.information_schema.schema_
 ```
 
 `[EXCEPT (statement_text)]` is used when `storeRawQueryText` is false.
+
+**Work on clusters (agent 1.27.0 and later).** Databricks writes no `system.query.history` row for work on an
+all-purpose or job cluster. The `cluster_*` streams send three other records of it, as recorded: the audit log's
+notebook and job commands (`runCommand`, present only when the workspace has verbose audit logs on), its table and
+volume credentials, and the lineage rows that carry no statement (the `lineage_*` streams take the rows that do, so no
+row is sent twice). `cluster_audit` also sends every row of Databricks' Predictive Optimization principal, whose id
+differs per account and is known only by its display name, so that its work can be told apart from people's. Trailox
+asks for the three streams only when the check-in reports `hasSessionLog: true` (the audit log is readable). The
+check-in carries `earliestClusterMicros`, the oldest command or credential row (not sent when 0), so the first windows
+start there; the agent reads it again once a day, not at every probe, because it scans the whole audit log.
+
+The agent changes two columns: `request_params`, only its `commandText` key (a cell's text), and `response`, only its
+`error_message` and `result` (a failed command's error can quote its cell):
+
+- when `storeRawQueryText` is true, the texts are masked in the workspace, inside the SELECT, before any row leaves:
+  `transform_values(request_params, (k, v) -> if(k = 'commandText', <mask>(v), v))` and
+  `named_struct('status_code', response.status_code, 'error_message', <mask>(response.error_message), 'result',
+  <mask>(response.result))`;
+- when it is false, they are not sent: `map_filter(request_params, (k, v) -> k <> 'commandText')`, and `response` keeps
+  only `status_code` (`error_message` and `result` are NULL).
+
+`<mask>` is 15 `regexp_replace` calls, in this order, each turning a secret into `<secret>`: a PEM private key (also
+one cut off before its END line), the password in `scheme://user:password@`, a bearer token, a JWT, a Databricks
+token (`dapi...`), an AWS access key id, a Google API key, a Slack token, a GitHub token, an Azure account key or
+shared access key, an Azure SAS signature, a quoted value after a quoted key that holds `secret`, `token`, `password`,
+`passwd`, `pwd`, `api_key`, `apikey`, `account.key`, `private_key` or `credentials` (`spark.conf.set`, `.option`), a
+quoted value after `password` or a similar word (SQL `OPTIONS`, single or double quotes), and the value of
+`name = value`, `name: value`, `name -> value`, `name => value`, `name := value` or `name == value` when the name is
+or ends in one of `secret`, `token`, `password`, `passwd`, `pwd`, `api_key`, `apikey`, `access_token`,
+`auth_token`, `client_secret`, `secret_key`, `private_key`, `aws_secret_access_key`, `aws_session_token`, `account.key`
+or `credentials`, with digits, `_` or `-` parts (`PASSWORD_PROD`, `token_v2`) and dotted parts (`fs.s3a.secret.key`)
+after it allowed. A reference to a secret
+(`dbutils.secrets.get`, `os.environ`, `os.getenv`) is not masked. The patterns are `DbxSecretMask.SecretPatterns`, tested
+by `tests/Trailox.Agent.Tests/Fixtures/databricks-secret-mask-vectors.json`. Every other key of `request_params`, and
+every other column, is sent as recorded.
 
 `catalog_service_principals` (agent 1.6.0 and later) is not a statement. Databricks records a
 service principal in its system tables by application id only, so to show it by name the agent

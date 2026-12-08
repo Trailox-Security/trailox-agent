@@ -61,6 +61,13 @@ public static class ProtocolInfo
         // catalog privileges and the owners ride on catalog_other_grants.
         public const string CatalogDirectory = "catalog_directory";
 
+        // Databricks (agent 1.27): work on all-purpose and job clusters, which writes no query history - the audit log's
+        // commands, credentials and Predictive Optimization rows, and the lineage rows with no statement, each sent as
+        // recorded.
+        public const string ClusterAudit = "cluster_audit";
+        public const string ClusterLineageTables = "cluster_lineage_tables";
+        public const string ClusterLineageColumns = "cluster_lineage_columns";
+
         // Redshift (agent 1.2): text sequences, plan steps and unloads are joined on the Trailox side.
         public const string QueryText = "query_text";
         public const string QueryDetail = "query_detail";
@@ -143,6 +150,14 @@ public sealed class EndpointCaps
     public bool HasSessionLog { get; set; }
     public long EarliestEventMicros { get; set; }
     public long EarliestSessionMicros { get; set; }
+
+    /// <summary>
+    /// Databricks only (agent 1.27): the oldest audit row the cluster stream uses (a notebook or job command, a table or
+    /// volume credential), in epoch micros; 0 when there is none or the audit log is not read. Not sent when 0, so no other
+    /// engine's caps carry it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long EarliestClusterMicros { get; set; }
 
     /// <summary>
     /// ClickHouse only (agent 1.16): when system.query_log was created, in epoch micros; 0 when unknown. A newer value than

@@ -18,6 +18,7 @@ public sealed class DbxSource : IEngineSource
     private readonly EndpointConfig _endpoint;
     private readonly HttpClient _api;
     private readonly DbxAuth _auth;
+    private readonly DailyEarliest _earliestCluster = new(TimeProvider.System);
 
     public DbxSource(HttpClient api, HttpClient links, EndpointConfig endpoint)
     {
@@ -48,6 +49,7 @@ public sealed class DbxSource : IEngineSource
             TextReadable = textReadable,
             EarliestEventMicros = await SoftLongAsync(DbxRawSelects.ProbeEarliestEvent, ct),
             EarliestSessionMicros = auditReadable ? await SoftLongAsync(DbxRawSelects.ProbeEarliestSession, ct) : 0,
+            EarliestClusterMicros = auditReadable ? await _earliestCluster.GetAsync(() => SoftLongAsync(DbxRawSelects.ProbeEarliestCluster, ct)) : 0,
         };
     }
 
@@ -178,4 +180,33 @@ public sealed class DbxSource : IEngineSource
 
     private static long AsLong(System.Text.Json.JsonElement row, int index) =>
         row.ValueKind == System.Text.Json.JsonValueKind.Array && row.GetArrayLength() > index && long.TryParse(row[index].ToString(), out var n) ? n : 0;
+
+    /// <summary>
+    /// The oldest cluster row (agent 1.27.0), read again only once a day. Only the cluster stream's first windows use it,
+    /// and the read scans the account's whole audit log, where verbose audit logs make commands most of the
+    /// rows: hourly, it would be 24 full scans a day on the customer's warehouse. A failed read (0) keeps the last value.
+    /// </summary>
+    internal sealed class DailyEarliest(TimeProvider clock)
+    {
+        internal static readonly TimeSpan Every = TimeSpan.FromDays(1);
+
+        private long _micros;
+        private DateTimeOffset? _attemptedAt;
+
+        public async Task<long> GetAsync(Func<Task<long>> read)
+        {
+            var now = clock.GetUtcNow();
+            if (_attemptedAt is { } at && now - at < Every)
+            {
+                return _micros;
+            }
+            _attemptedAt = now;
+            var value = await read();
+            if (value > 0)
+            {
+                _micros = value;
+            }
+            return _micros;
+        }
+    }
 }

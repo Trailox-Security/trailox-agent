@@ -50,6 +50,13 @@ public static class DbxRawSelects
     public const string ProbeEarliestSession =
         "SELECT COALESCE(min(unix_micros(event_time)), 0) FROM system.access.audit WHERE service_name = 'accounts'";
 
+    /// <summary>
+    /// Agent 1.27.0: the oldest row the cluster stream uses. It goes on the check-in, so the first window starts there
+    /// and no earlier one is asked for: every window is a statement on the customer's warehouse, an empty one too.
+    /// </summary>
+    public const string ProbeEarliestCluster =
+        $"SELECT COALESCE(min(unix_micros(event_time)), 0) FROM system.access.audit WHERE {ClusterCommand} OR {ClusterCredential}";
+
     // ---- streams ----
 
     /// <summary>
@@ -72,6 +79,56 @@ public static class DbxRawSelects
     /// <summary>The sign-in feed is the accounts service; which of its actions are sign-ins is Trailox's to decide.</summary>
     public static string Sessions(long startMicros, long endMicros) =>
         $"SELECT * FROM system.access.audit WHERE {Window("event_time", startMicros, endMicros)} AND service_name = 'accounts'";
+
+    // ---- work on clusters (agent 1.27.0) ----
+    //
+    // Databricks writes no query history for work on an all-purpose or job cluster. These streams send three other
+    // records of it, as recorded: the audit log's notebook and job commands (verbose audit logs only), its table and volume
+    // credentials, and the lineage rows that carry no statement.
+
+    private const string ClusterCommand = "(service_name IN ('notebook', 'jobs') AND action_name = 'runCommand')";
+
+    private const string ClusterCredential =
+        "(service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))";
+
+    /// <summary>The display name Databricks gives its Predictive Optimization principal in every account.</summary>
+    public const string PredictiveOptimization = "Predictive Optimization Service Principal";
+
+    private static readonly string PlatformRow =
+        $"(identity_metadata.run_as_display_name = {Lit(PredictiveOptimization)} OR identity_metadata.run_by_display_name = {Lit(PredictiveOptimization)})";
+
+    /// <summary>
+    /// One window of the audit rows of work on clusters: notebook and job commands, table and volume credentials, and every
+    /// row of Databricks' Predictive Optimization principal, whose id differs per account and is known only by its rows.
+    /// </summary>
+    /// <remarks>
+    /// 🔴 THE ONE TRANSFORMATION: request_params.commandText, a cell's text, is masked here, in the workspace
+    ///    (<see cref="DbxSecretMask"/>), and is not selected at all when the customer keeps statement text at home. Every
+    ///    other column, and every other key of request_params, is sent as Databricks recorded it.
+    /// ⚠ request_params comes last: Databricks SQL has no SELECT * REPLACE. Rows are sent keyed by column name, so the
+    ///   order does not matter.
+    /// </remarks>
+    public static string ClusterAudit(EndpointConfig endpoint, long startMicros, long endMicros)
+    {
+        var parameters = endpoint.StoreRawQueryText
+            ? $"transform_values(request_params, (k, v) -> if(k = 'commandText', {DbxSecretMask.MaskExpr("v")}, v))"
+            : "map_filter(request_params, (k, v) -> k <> 'commandText')";
+        // A failed command's error_message can quote its cell (an exception showing the line), so the response's two
+        // texts follow the command text: masked when text is kept, not sent when it is not. status_code is sent as is.
+        var response = endpoint.StoreRawQueryText
+            ? "named_struct('status_code', response.status_code, "
+              + $"'error_message', {DbxSecretMask.MaskExpr("response.error_message")}, 'result', {DbxSecretMask.MaskExpr("response.result")})"
+            : "named_struct('status_code', response.status_code, 'error_message', CAST(NULL AS STRING), 'result', CAST(NULL AS STRING))";
+        return $"SELECT * EXCEPT (request_params, response), {parameters} AS request_params, {response} AS response FROM system.access.audit "
+               + $"WHERE {Window("event_time", startMicros, endMicros)} AND ({ClusterCommand} OR {ClusterCredential} OR {PlatformRow})";
+    }
+
+    /// <summary>The lineage rows the statement stream leaves out: those with no statement, from clusters.</summary>
+    public static string ClusterTableLineage(long startMicros, long endMicros) =>
+        $"SELECT * FROM system.access.table_lineage WHERE {Window("event_time", startMicros, endMicros)} AND statement_id IS NULL";
+
+    public static string ClusterColumnLineage(long startMicros, long endMicros) =>
+        $"SELECT * FROM system.access.column_lineage WHERE {Window("event_time", startMicros, endMicros)} AND statement_id IS NULL";
 
     // ---- catalog (daily) ----
 
@@ -223,6 +280,9 @@ public static class DbxRawSelects
         ProtocolInfo.Streams.LineageTables => TableLineage(task.StartMicros, task.EndMicros),
         ProtocolInfo.Streams.LineageColumns => ColumnLineage(task.StartMicros, task.EndMicros),
         ProtocolInfo.Streams.Sessions => Sessions(task.StartMicros, task.EndMicros),
+        ProtocolInfo.Streams.ClusterAudit => ClusterAudit(endpoint, task.StartMicros, task.EndMicros),
+        ProtocolInfo.Streams.ClusterLineageTables => ClusterTableLineage(task.StartMicros, task.EndMicros),
+        ProtocolInfo.Streams.ClusterLineageColumns => ClusterColumnLineage(task.StartMicros, task.EndMicros),
         ProtocolInfo.Streams.CatalogTables => CatalogTables(endpoint),
         ProtocolInfo.Streams.CatalogColumns => CatalogColumns(endpoint),
         ProtocolInfo.Streams.CatalogTablePrivileges => CatalogTablePrivileges(endpoint),
