@@ -1,0 +1,13 @@
+# gitleaks reads this file from the repository root (release.yml runs it over the full history).
+# The default rules stay; one fixture is allowed.
+
+title = "trailox-agent"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake secrets that test the Databricks command-text mask (agent 1.27.0). Every value is invented or a documented example."
+paths = [
+  '''databricks-secret-mask-vectors\.json$''',
+]

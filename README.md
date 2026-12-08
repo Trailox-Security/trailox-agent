@@ -232,12 +232,22 @@ Self-managed or ClickHouse Cloud, over the HTTP interface (usually 8443 with TLS
 A Unity Catalog workspace, through the SQL Statement Execution API over HTTPS.
 
 - **Reads:** `system.query.history`, `system.access.table_lineage`,
-  `system.access.column_lineage`, `system.access.audit` (sign-ins), and daily the
+  `system.access.column_lineage`, `system.access.audit` (sign-ins, and work on clusters), and daily the
   `information_schema` tables, columns and privileges of your catalogs.
 - **Service principal names (from 1.6.0):** Databricks records a service principal by its
   application id only, so once a day the agent also lists the workspace's service principals
   (application id, display name, active) from the workspace directory. Read-only, and no grant
   is needed. See [docs/PROTOCOL.md](docs/PROTOCOL.md) 6b.
+- **Work on clusters (from 1.27.0):** Databricks keeps no query history for notebooks and jobs on
+  all-purpose or job clusters, so the agent also reads, from the same audit and lineage tables, the
+  notebook and job commands (verbose audit logs only), the table and volume credentials, and the
+  lineage rows that carry no statement. A command's text, and the error a failed command returns, are
+  masked in the workspace before they leave: values that a known name (`password`, `token`, `secret`,
+  ...) or a known shape (a private key, a Databricks, AWS, GitHub or Slack token) marks as secret
+  become `<secret>`. With `storeRawQueryText: false` the query removes both in the workspace, so
+  neither is sent. Trailox
+  asks for this work only with the sign-ins, so `collectSessionLog: false` turns it off too. No new
+  grant is needed. See [docs/PROTOCOL.md](docs/PROTOCOL.md) 6b.
 - **Who reaches each table (from 1.20.0):** once a day the agent also reads:
   - the catalog privileges and the owners of catalogs, schemata and tables;
   - the workspace directory: users, service principals, and groups with their members;

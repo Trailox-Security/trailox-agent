@@ -1,0 +1,258 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Trailox.Agent.Config;
+using Trailox.Agent.Engines.Databricks;
+using Trailox.Agent.Protocol;
+
+namespace Trailox.Agent.Tests;
+
+/// <summary>
+/// Agent 1.27.0: the three streams of work on Databricks clusters, and the secret mask that runs on a cell's text before it
+/// leaves the workspace.
+/// </summary>
+public class DbxClusterStreamsTests
+{
+    private static EndpointConfig Endpoint(bool text = true) => new()
+    {
+        Alias = "lakehouse", Engine = "databricks", Host = "dbc-12345678-abcd.cloud.databricks.com",
+        ClusterName = "0123456789abcdef", Username = "00000000-1111-2222-3333-444444444444", StoreRawQueryText = text,
+    };
+
+    private sealed record Vector(string Name, string Input, string Expected);
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "trailox-agent.sln")))
+        {
+            dir = dir.Parent;
+        }
+        Assert.NotNull(dir);
+        return dir!.FullName;
+    }
+
+    private static IReadOnlyList<Vector> Vectors()
+    {
+        var path = Path.Combine(RepoRoot(), "tests", "Trailox.Agent.Tests", "Fixtures", "databricks-secret-mask-vectors.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.GetProperty("vectors").EnumerateArray()
+            .Select(v => new Vector(v.GetProperty("name").GetString()!, v.GetProperty("input").GetString()!, v.GetProperty("expected").GetString()!))
+            .ToArray();
+    }
+
+    /// <summary>The list as the workspace runs it, in .NET regexes: each pattern in order over the whole text.</summary>
+    private static string Mask(string text) =>
+        DbxSecretMask.SecretPatterns.Aggregate(text, (t, p) => Regex.Replace(t, p.Pattern, p.Replacement));
+
+    public static IEnumerable<object[]> VectorNames() => Vectors().Select(v => new object[] { v.Name });
+
+    /// <summary>
+    /// 🔴 ONE TEST PER VECTOR: a pattern changed without its vectors fails here, by the vector's name.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(VectorNames))]
+    public void The_mask_turns_each_vector_into_its_expected_text(string name)
+    {
+        var vector = Vectors().Single(v => v.Name == name);
+        Assert.Equal(vector.Expected, Mask(vector.Input));
+    }
+
+    [Fact]
+    public void Masking_masked_text_changes_nothing()
+    {
+        foreach (var vector in Vectors())
+        {
+            Assert.Equal(vector.Expected, Mask(vector.Expected));
+        }
+    }
+
+    /// <summary>⚠ No \b and no lookbehind: a \b copied into a Spark literal by hand is a backspace, and lookbehind is where Java and .NET part.</summary>
+    [Fact]
+    public void The_patterns_avoid_word_boundaries_and_lookbehind()
+    {
+        foreach (var (name, pattern, _) in DbxSecretMask.SecretPatterns)
+        {
+            Assert.False(pattern.Contains(@"\b"), name);
+            Assert.False(pattern.Contains("(?<"), name);
+        }
+    }
+
+    /// <summary>
+    /// 🔴 A CELL CAN HOLD 200 KB OF BASE64 OR HEX, and the mask runs over every cell on the customer's warehouse. A pattern
+    ///    that any position may start with an unbounded run is quadratic there. The limit is generous: a linear pattern
+    ///    takes milliseconds.
+    /// </summary>
+    [Fact]
+    public void Every_pattern_finishes_quickly_on_a_200_kb_cell()
+    {
+        const int size = 200_000;
+        var random = new Random(20261208);
+        string Cell(string alphabet) => new(Enumerable.Range(0, size).Select(_ => alphabet[random.Next(alphabet.Length)]).ToArray());
+        string Repeat(string unit) => string.Concat(Enumerable.Repeat(unit, size / unit.Length));
+        var cells = new Dictionary<string, string>
+        {
+            ["base64"] = Cell("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"),
+            ["one run, no slash"] = Cell("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-"),
+            ["hex"] = Cell("0123456789abcdef"),
+            ["url starts"] = string.Concat(Enumerable.Repeat("a://b:", size / 6)),
+            ["keywords"] = string.Concat(Enumerable.Repeat("token=\"", size / 7)),
+            // Each literal a pattern starts at, repeated: a run that can hold its own literal restarts at every repeat.
+            ["eyJ repeated"] = Repeat("eyJ"),
+            ["a jwt's first dot, then eyJ repeated"] = "eyJaaaaaaaa." + Repeat("eyJ"),
+            ["pem BEGIN line repeated"] = Repeat("-----BEGIN RSA PRIVATE KEY-----"),
+            ["AKIA repeated"] = Repeat("AKIA"),
+            ["dapi repeated"] = Repeat("dapi"),
+            ["AIza repeated"] = Repeat("AIza"),
+            ["xoxb- repeated"] = Repeat("xoxb-"),
+            ["ghp_ repeated"] = Repeat("ghp_"),
+            ["bearer repeated"] = Repeat("bearer "),
+            ["urls with a path"] = Repeat("a://b:c/"),
+            ["keyword suffixes"] = Repeat("password_"),
+            ["sql options, no closing quote"] = Repeat("password '"),
+            ["sql options, no closing double quote"] = Repeat("password \""),
+            ["arrows, no value"] = Repeat("\"password\" -> "),
+        };
+
+        foreach (var (cellName, cell) in cells)
+        {
+            foreach (var (name, pattern, replacement) in DbxSecretMask.SecretPatterns)
+            {
+                var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+                var ex = Record.Exception(() => regex.Replace(cell, replacement));
+                Assert.True(ex is null, $"{name} on the {cellName} cell: {ex?.GetType().Name}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 🔴 EVERY PATTERN REACHES SPARK THROUGH Lit(), backslash then quote: a pattern pasted raw would lose its backslashes in
+    ///    Spark's literal parser. The first pattern is innermost, so it runs first.
+    /// </summary>
+    [Fact]
+    public void The_mask_embeds_every_pattern_escaped_for_spark_in_order()
+    {
+        var expr = DbxSecretMask.MaskExpr("x");
+
+        Assert.Equal(DbxSecretMask.SecretPatterns.Length, Regex.Matches(expr, "regexp_replace\\(").Count);
+        foreach (var (_, pattern, replacement) in DbxSecretMask.SecretPatterns)
+        {
+            Assert.Contains(DbxRawSelects.Lit(pattern), expr);
+            Assert.Contains(DbxRawSelects.Lit(replacement), expr);
+        }
+        Assert.StartsWith(string.Concat(Enumerable.Repeat("regexp_replace(", DbxSecretMask.SecretPatterns.Length)) + "x, "
+                          + DbxRawSelects.Lit(DbxSecretMask.SecretPatterns[0].Pattern), expr);
+    }
+
+    /// <summary>
+    /// The audit stream: commands, credentials and the Predictive Optimization principal's rows, in the window. A cell's text
+    /// and the response's two texts are masked in the SELECT; every other key of request_params is sent as recorded.
+    /// </summary>
+    [Fact]
+    public void Cluster_audit_reads_three_kinds_of_row_and_masks_the_command_and_response_texts()
+    {
+        var sql = DbxRawSelects.ClusterAudit(Endpoint(), 1000, 2000);
+
+        Assert.StartsWith("SELECT * EXCEPT (request_params, response), transform_values(request_params, (k, v) -> if(k = 'commandText', regexp_replace(", sql);
+        Assert.Contains(DbxSecretMask.MaskExpr("v") + ", v)) AS request_params, named_struct('status_code', response.status_code, ", sql);
+        Assert.Contains("'error_message', " + DbxSecretMask.MaskExpr("response.error_message") + ", 'result', "
+                        + DbxSecretMask.MaskExpr("response.result") + ") AS response FROM system.access.audit WHERE ", sql);
+        Assert.Contains("event_time > timestamp_micros(1000L) AND event_time <= timestamp_micros(2000L)", sql);
+        Assert.Contains("(service_name IN ('notebook', 'jobs') AND action_name = 'runCommand')", sql);
+        Assert.Contains("(service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))", sql);
+        Assert.Contains("identity_metadata.run_as_display_name = 'Predictive Optimization Service Principal'", sql);
+        Assert.Contains("identity_metadata.run_by_display_name = 'Predictive Optimization Service Principal'", sql);
+        Assert.DoesNotContain("service_name = 'accounts'", sql);
+    }
+
+    /// <summary>When the customer keeps statement text at home, a cell's text and the response's texts are not sent at all.</summary>
+    [Fact]
+    public void Cluster_audit_drops_the_command_text_when_the_customer_keeps_text_at_home()
+    {
+        var sql = DbxRawSelects.ClusterAudit(Endpoint(text: false), 1000, 2000);
+
+        Assert.StartsWith("SELECT * EXCEPT (request_params, response), map_filter(request_params, (k, v) -> k <> 'commandText') AS request_params, "
+                          + "named_struct('status_code', response.status_code, 'error_message', CAST(NULL AS STRING), 'result', CAST(NULL AS STRING)) AS response FROM", sql);
+        Assert.DoesNotContain("regexp_replace", sql);
+    }
+
+    /// <summary>The cluster lineage streams take exactly the rows the statement streams leave out, so no row is sent twice.</summary>
+    [Fact]
+    public void Cluster_lineage_is_the_rows_without_a_statement()
+    {
+        Assert.Equal("SELECT * FROM system.access.table_lineage WHERE event_time > timestamp_micros(1L) AND event_time <= timestamp_micros(2L) AND statement_id IS NULL",
+            DbxRawSelects.ClusterTableLineage(1, 2));
+        Assert.Equal("SELECT * FROM system.access.column_lineage WHERE event_time > timestamp_micros(1L) AND event_time <= timestamp_micros(2L) AND statement_id IS NULL",
+            DbxRawSelects.ClusterColumnLineage(1, 2));
+        Assert.Equal(DbxRawSelects.TableLineage(1, 2).Replace("IS NOT NULL", "IS NULL"), DbxRawSelects.ClusterTableLineage(1, 2));
+        Assert.Equal(DbxRawSelects.ColumnLineage(1, 2).Replace("IS NOT NULL", "IS NULL"), DbxRawSelects.ClusterColumnLineage(1, 2));
+    }
+
+    [Theory]
+    [InlineData(ProtocolInfo.Streams.ClusterAudit, "FROM system.access.audit")]
+    [InlineData(ProtocolInfo.Streams.ClusterLineageTables, "FROM system.access.table_lineage")]
+    [InlineData(ProtocolInfo.Streams.ClusterLineageColumns, "FROM system.access.column_lineage")]
+    public void Each_cluster_stream_has_its_select_and_nothing_is_joined(string stream, string source)
+    {
+        var sql = DbxRawSelects.ForTask(Endpoint(), new AgentTask { Stream = stream, StartMicros = 1, EndMicros = 2 });
+
+        Assert.NotNull(sql);
+        Assert.Contains(source, sql);
+        Assert.DoesNotContain("JOIN", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GROUP BY", sql, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The oldest row the cluster stream uses: the same two filters as its commands and credentials.</summary>
+    [Fact]
+    public void The_earliest_probe_reads_the_commands_and_credentials()
+    {
+        Assert.Equal(
+            "SELECT COALESCE(min(unix_micros(event_time)), 0) FROM system.access.audit WHERE (service_name IN ('notebook', 'jobs') AND action_name = 'runCommand') "
+            + "OR (service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))",
+            DbxRawSelects.ProbeEarliestCluster);
+    }
+
+    /// <summary>The caps carry the oldest cluster row only when there is one, so no other engine's check-in names it.</summary>
+    [Fact]
+    public void The_earliest_cluster_row_is_sent_only_when_known()
+    {
+        Assert.DoesNotContain("earliestClusterMicros", JsonSerializer.Serialize(new EndpointCaps(), ProtocolInfo.Json));
+        Assert.Contains("\"earliestClusterMicros\":1765000000000000",
+            JsonSerializer.Serialize(new EndpointCaps { EarliestClusterMicros = 1765000000000000 }, ProtocolInfo.Json));
+    }
+
+    private sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = start;
+
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    /// <summary>
+    /// The oldest cluster row is read once a day, not at every probe: the read scans the account's whole audit log. A
+    /// failed read keeps the last value, and the next day reads again.
+    /// </summary>
+    [Fact]
+    public async Task The_oldest_cluster_row_is_read_once_a_day_and_a_failure_keeps_the_last_value()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 8, 10, 0, 0, TimeSpan.Zero));
+        var earliest = new DbxSource.DailyEarliest(clock);
+        var reads = 0;
+        var answers = new Queue<long>(new long[] { 1765000000000000, 0, 1765100000000000 });
+        Task<long> Read()
+        {
+            reads++;
+            return Task.FromResult(answers.Dequeue());
+        }
+
+        Assert.Equal(1765000000000000, await earliest.GetAsync(Read));
+        clock.Now += TimeSpan.FromHours(23);
+        Assert.Equal(1765000000000000, await earliest.GetAsync(Read));
+        Assert.Equal(1, reads);
+
+        clock.Now += TimeSpan.FromHours(1);
+        Assert.Equal(1765000000000000, await earliest.GetAsync(Read));    // read again; it failed (0)
+        clock.Now += DbxSource.DailyEarliest.Every;
+        Assert.Equal(1765100000000000, await earliest.GetAsync(Read));
+        Assert.Equal(3, reads);
+    }
+}
