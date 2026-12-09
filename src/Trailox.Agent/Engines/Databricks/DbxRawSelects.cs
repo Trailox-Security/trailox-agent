@@ -102,25 +102,39 @@ public static class DbxRawSelects
     /// row of Databricks' Predictive Optimization principal, whose id differs per account and is known only by its rows.
     /// </summary>
     /// <remarks>
-    /// 🔴 THE ONE TRANSFORMATION: request_params.commandText, a cell's text, is masked here, in the workspace
-    ///    (<see cref="DbxSecretMask"/>), and is not selected at all when the customer keeps statement text at home. Every
-    ///    other column, and every other key of request_params, is sent as Databricks recorded it.
+    /// 🔴 THE ONE TRANSFORMATION: request_params.commandText, a cell's text, is sent as its shape here, in the workspace
+    ///    (<see cref="DbxKeptText"/>: masked, then every quoted value and number to '?'; nothing for a shell cell), and is
+    ///    not selected at all when the customer keeps statement text at home. Every other column, and every other key of
+    ///    request_params, is sent as Databricks recorded it.
     /// ⚠ request_params comes last: Databricks SQL has no SELECT * REPLACE. Rows are sent keyed by column name, so the
     ///   order does not matter.
+    /// ⚠ THE SHAPE AND THE SHELL TEST ARE MADE ONCE PER ROW, in two inner queries (cmd_shape, then cmd_shell, which reads
+    ///   it), and read by name for the command text, error_message and result. Neither column is sent.
     /// </remarks>
     public static string ClusterAudit(EndpointConfig endpoint, long startMicros, long endMicros)
     {
-        var parameters = endpoint.StoreRawQueryText
-            ? $"transform_values(request_params, (k, v) -> if(k = 'commandText', {DbxSecretMask.MaskExpr("v")}, v))"
-            : "map_filter(request_params, (k, v) -> k <> 'commandText')";
+        var rows = $"SELECT * FROM system.access.audit WHERE {Window("event_time", startMicros, endMicros)} "
+                   + $"AND ({ClusterCommand} OR {ClusterCredential} OR {PlatformRow})";
+        if (!endpoint.StoreRawQueryText)
+        {
+            return "SELECT * EXCEPT (request_params, response), map_filter(request_params, (k, v) -> k <> 'commandText') AS request_params, "
+                   + "named_struct('status_code', response.status_code, 'error_message', CAST(NULL AS STRING), 'result', CAST(NULL AS STRING)) AS response "
+                   + $"FROM ({rows}) cluster_rows";
+        }
+        const string text = "request_params['commandText']";
+        const string language = "request_params['commandLanguage']";
+        var shaped = $"SELECT *, {DbxKeptText.ShapeExpr($"COALESCE({text}, '')")} AS cmd_shape FROM ({rows}) cluster_rows";
+        var decided = $"SELECT *, ({DbxKeptText.IsShellExpr(text, language)} OR {DbxKeptText.IPythonEscapeExpr("cmd_shape", language)}) AS cmd_shell "
+                      + $"FROM ({shaped}) shaped_rows";
         // A failed command's error_message can quote its cell (an exception showing the line), so the response's two
-        // texts follow the command text: masked when text is kept, not sent when it is not. status_code is sent as is.
-        var response = endpoint.StoreRawQueryText
-            ? "named_struct('status_code', response.status_code, "
-              + $"'error_message', {DbxSecretMask.MaskExpr("response.error_message")}, 'result', {DbxSecretMask.MaskExpr("response.result")})"
-            : "named_struct('status_code', response.status_code, 'error_message', CAST(NULL AS STRING), 'result', CAST(NULL AS STRING))";
-        return $"SELECT * EXCEPT (request_params, response), {parameters} AS request_params, {response} AS response FROM system.access.audit "
-               + $"WHERE {Window("event_time", startMicros, endMicros)} AND ({ClusterCommand} OR {ClusterCredential} OR {PlatformRow})";
+        // texts follow the command text: their shape when the cell is not a shell cell, else not sent. status_code is
+        // sent as is.
+        return "SELECT * EXCEPT (request_params, response, cmd_shape, cmd_shell), "
+               + "transform_values(request_params, (k, v) -> if(k = 'commandText', if(cmd_shell, '', cmd_shape), v)) AS request_params, "
+               + "named_struct('status_code', response.status_code, "
+               + $"'error_message', if(cmd_shell, CAST(NULL AS STRING), {DbxKeptText.ShapeExpr("response.error_message")}), "
+               + $"'result', if(cmd_shell, CAST(NULL AS STRING), {DbxKeptText.ShapeExpr("response.result")})) AS response "
+               + $"FROM ({decided}) decided_rows";
     }
 
     /// <summary>The lineage rows the statement stream leaves out: those with no statement, from clusters.</summary>
