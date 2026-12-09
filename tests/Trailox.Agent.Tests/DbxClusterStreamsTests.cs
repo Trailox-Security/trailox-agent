@@ -183,7 +183,11 @@ public class DbxClusterStreamsTests
     /// <summary>The kept text as the workspace runs it, in .NET regexes: the shell test, then the mask and the shape rule.</summary>
     private static string Kept(string language, string text)
     {
-        if (DbxKeptText.ShellLanguages.Contains(language.ToLowerInvariant()) || Regex.IsMatch(text, DbxKeptText.ShellLinePattern))
+        var lang = language.ToLowerInvariant();
+        if (DbxKeptText.ShellLanguages.Contains(lang)
+            || Regex.IsMatch(text, DbxKeptText.ShellLinePattern)
+            || (lang == "python" && Regex.IsMatch(text, DbxKeptText.PythonShellAssignmentPattern))
+            || Regex.Matches(text, DbxKeptText.MagicPattern).Any(m => !DbxKeptText.KeptMagics.Contains(m.Groups[1].Value.ToLowerInvariant())))
         {
             return "";
         }
@@ -232,24 +236,40 @@ public class DbxClusterStreamsTests
         Assert.Equal("regexp_replace(regexp_replace(regexp_replace(" + DbxSecretMask.MaskExpr("x") + ", "
                      + DbxRawSelects.Lit(DbxKeptText.EscapePattern) + ", ''), " + DbxRawSelects.Lit(DbxKeptText.StringOrCommentPattern)
                      + ", '?'), " + DbxRawSelects.Lit(DbxKeptText.NumberPattern) + ", '?')", DbxKeptText.ShapeExpr("x"));
-        Assert.Equal("(lower(COALESCE(lang, '')) IN ('shell', 'sh', 'bash') OR COALESCE(x, '') RLIKE "
-                     + DbxRawSelects.Lit(DbxKeptText.ShellLinePattern) + ")", DbxKeptText.IsShellExpr("x", "lang"));
-        Assert.DoesNotContain(@"\b", DbxKeptText.ShellLinePattern);
-        Assert.DoesNotContain(@"\s*", DbxKeptText.ShellLinePattern);
+        Assert.Equal("(lower(COALESCE(lang, '')) IN ('shell', 'sh', 'bash') "
+                     + "OR COALESCE(x, '') RLIKE " + DbxRawSelects.Lit(DbxKeptText.ShellLinePattern) + " "
+                     + "OR (lower(COALESCE(lang, '')) = 'python' AND COALESCE(x, '') RLIKE " + DbxRawSelects.Lit(DbxKeptText.PythonShellAssignmentPattern) + ") "
+                     + "OR exists(regexp_extract_all(COALESCE(x, ''), " + DbxRawSelects.Lit(DbxKeptText.MagicPattern) + ", 1), "
+                     + "magic -> lower(magic) NOT IN ('run', 'sql', 'python', 'scala', 'r', 'md', 'md-sandbox', 'time', 'timeit', "
+                     + "'capture', 'matplotlib', 'load_ext', 'autoreload')))", DbxKeptText.IsShellExpr("x", "lang"));
+        foreach (var pattern in ShellPatterns)
+        {
+            Assert.DoesNotContain(@"\b", pattern);
+            Assert.DoesNotContain(@"\s*", pattern);
+        }
+        // The magic name is the pattern's one group: regexp_extract_all(..., 1) reads it.
+        Assert.Equal(2, new Regex(DbxKeptText.MagicPattern).GetGroupNumbers().Length);
+        Assert.All(DbxKeptText.KeptMagics, m => Assert.Equal(m.ToLowerInvariant(), m));
     }
 
+    private static readonly string[] ShellPatterns =
+        { DbxKeptText.ShellLinePattern, DbxKeptText.PythonShellAssignmentPattern, DbxKeptText.MagicPattern };
+
     /// <summary>
-    /// ⚠ A CELL OF 200 KB OF BLANK LINES OR BANGS: the shell test runs over every cell on the customer's warehouse, so it
-    ///   must stay linear.
+    /// ⚠ A CELL OF 200 KB OF BLANK LINES, BANGS, MAGICS OR NAME LISTS: the shell test runs over every cell on the
+    ///   customer's warehouse, so it must stay linear.
     /// </summary>
     [Fact]
     public void The_shell_test_finishes_quickly_on_a_200_kb_cell()
     {
-        foreach (var unit in new[] { "\n", " \n", "\r", "%s\n", "\t%%ba\n", "x!\n" })
+        foreach (var unit in new[] { "\n", " \n", "\r", "%s\n", "\t%%ba\n", "x!\n", "%", "\n%", "a, ", "\na =", "a b " })
         {
             var cell = string.Concat(Enumerable.Repeat(unit, 200_000 / unit.Length));
-            var regex = new Regex(DbxKeptText.ShellLinePattern, RegexOptions.None, TimeSpan.FromSeconds(5));
-            Assert.Null(Record.Exception(() => regex.IsMatch(cell)));
+            foreach (var pattern in ShellPatterns)
+            {
+                var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+                Assert.Null(Record.Exception(() => regex.Matches(cell).Count));
+            }
         }
     }
 
@@ -261,7 +281,7 @@ public class DbxClusterStreamsTests
     public void The_shape_finishes_quickly_on_a_200_kb_cell()
     {
         var patterns = new[] { DbxKeptText.EscapePattern, DbxKeptText.StringOrCommentPattern, DbxKeptText.NumberPattern };
-        foreach (var unit in new[] { "'", "\"", "''", "\"\"", "'''x", "/*", "*/", "#", "-", "/", "\\", "1.", "x" })
+        foreach (var unit in new[] { "'", "\"", "''", "\"\"", "'''x", "/*", "*/", "#", "-", "/", "\\", "1.", "x", "`", "`'" })
         {
             var cell = "a = " + string.Concat(Enumerable.Repeat(unit, 200_000 / unit.Length));
             foreach (var pattern in patterns)

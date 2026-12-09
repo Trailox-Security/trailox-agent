@@ -245,8 +245,9 @@ A Unity Catalog workspace, through the SQL Statement Execution API over HTTPS.
   sent only as their shape, made in the workspace before they leave: values that a known name
   (`password`, `token`, `secret`, ...) or a known shape (a private key, a Databricks, AWS, GitHub or
   Slack token) marks as secret become `<secret>`, then every quoted string, every comment and every
-  number becomes `?` (from 1.28.0). A shell cell (`%sh`, `!command`, `%pip`, `%env`, ...) sends no
-  text at all. With
+  number becomes `?` (from 1.28.0). A cell that runs a shell (`%sh`, `!command`, `x = !command`)
+  or another magic than `%run`, `%sql` and the language and timing ones (`%pip`, `%env`, `%fs`, ...)
+  sends no text at all. With
   `storeRawQueryText: false` the query removes both in the workspace, so neither is sent. Trailox
   asks for this work only with the sign-ins, so `collectSessionLog: false` turns it off too. No new
   grant is needed. See [docs/PROTOCOL.md](docs/PROTOCOL.md) 6b.

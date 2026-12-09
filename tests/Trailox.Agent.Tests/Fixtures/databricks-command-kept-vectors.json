@@ -1,5 +1,5 @@
 {
-  "comment": "The command text that is kept. A shell cell keeps '' (commandLanguage shell, sh or bash, or a line that starts with %sh, %%bash, %system, %script, %pip, %conda, %env, %set_env, %%writefile or !). Any other cell is masked (databricks-secret-mask-vectors.json), its backslash escapes are removed, every string and comment becomes ? in one left-to-right pass, and every number becomes ?. Fake values only.",
+  "comment": "The command text that is kept. A shell cell keeps '': its commandLanguage is shell, sh or bash, a line starts with !, a python line assigns a shell's output (x = !cmd), or a line starts with a magic other than %run, %sql, %python, %scala, %r, %md, %md-sandbox, %time, %timeit, %capture, %matplotlib, %load_ext and %autoreload. Any other cell is masked (databricks-secret-mask-vectors.json), its backslash escapes are removed, every string and comment becomes ? in one left-to-right pass, and every number becomes ?. Fake values only.",
   "vectors": [
     {
       "name": "sql_literals",
@@ -264,6 +264,96 @@
       "language": "python",
       "input": "spark.sql(\"\"\"SELECT * FROM t WHERE name = 'FAKEVAL'\"\"\")",
       "expected": "spark.sql(?)"
+    },
+    {
+      "name": "python_shell_assignment",
+      "language": "python",
+      "input": "files = !ls /secure/FAKEVALdir",
+      "expected": ""
+    },
+    {
+      "name": "python_shell_assignment_two_names",
+      "language": "python",
+      "input": "out, err = !curl -u u:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "scala_negation_is_not_a_shell",
+      "language": "scala",
+      "input": "val ok = !done\nval p = \"FAKEVAL\"",
+      "expected": "val ok = !done\nval p = ?"
+    },
+    {
+      "name": "r_negation_is_not_a_shell",
+      "language": "r",
+      "input": "keep = !is.na(x)\nk = 'FAKEVAL'",
+      "expected": "keep = !is.na(x)\nk = ?"
+    },
+    {
+      "name": "sx_magic",
+      "language": "python",
+      "input": "%sx cat /etc/FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "bang_cell_magic",
+      "language": "python",
+      "input": "%%!\ncurl -u u:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "perl_cell_magic",
+      "language": "python",
+      "input": "%%perl\nmy $p = FAKEVAL;",
+      "expected": ""
+    },
+    {
+      "name": "alias_magic",
+      "language": "python",
+      "input": "%alias up curl -u u:FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "fs_magic",
+      "language": "python",
+      "input": "%fs put /tmp/x FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "config_magic",
+      "language": "python",
+      "input": "%config Store.password = FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "sql_magic_keeps_its_shape",
+      "language": "python",
+      "input": "%sql SELECT * FROM t WHERE k = 'FAKEVAL'",
+      "expected": "%sql SELECT * FROM t WHERE k = ?"
+    },
+    {
+      "name": "time_cell_magic_keeps_its_shape",
+      "language": "python",
+      "input": "%%time\nx = 'FAKEVAL'",
+      "expected": "%%time\nx = ?"
+    },
+    {
+      "name": "percent_continuation_drops_its_text",
+      "language": "python",
+      "input": "s = ('%s'\n     % 'FAKEVAL')",
+      "expected": ""
+    },
+    {
+      "name": "backquoted_name_with_an_apostrophe",
+      "language": "sql",
+      "input": "SELECT `it's` FROM t WHERE p = 'FAKEVAL'",
+      "expected": "SELECT ? FROM t WHERE p = ?"
+    },
+    {
+      "name": "backquoted_names_stay",
+      "language": "sql",
+      "input": "SELECT * FROM `my-cat`.`s`.`t` WHERE x = 'FAKEVAL'",
+      "expected": "SELECT * FROM `my-cat`.`s`.`t` WHERE x = ?"
     }
   ]
 }

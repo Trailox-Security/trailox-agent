@@ -405,9 +405,12 @@ The agent changes two columns: `request_params`, only its `commandText` key (a c
 
 `<shape>(x)` is `<mask>(x)` with its backslash escapes removed, then every string (`"""..."""`, `'''...'''`, `"..."`,
 `'...'`) and every comment (`#`, `--` or `//` to the end of the line, `/* */`) becomes `?` in one left-to-right pass,
-then every number: `x = ("admin", 42)  # don't` is sent as `x = (?, ?)  ?`. `<shell>` is true for a shell cell: its
-`commandLanguage` is `shell`, `sh` or `bash`, or one of its lines starts with `%sh`, `%%bash`, `%system`, `%script`,
-`%pip`, `%conda`, `%env`, `%set_env`, `%%writefile` or `!`. A shell's arguments are not quoted (`curl -u user:password`), so the agent sends no text for such a cell. The rules
+then every number: `x = ("admin", 42)  # don't` is sent as `x = (?, ?)  ?`. `<shell>` is true for a cell that sends no
+text: its `commandLanguage` is `shell`, `sh` or `bash`; one of its lines starts with `!`; in a `python` cell, a line
+assigns a shell's output (`files = !ls`); or one of its lines starts with a magic other than `%run`, `%sql`,
+`%python`, `%scala`, `%r`, `%md`, `%md-sandbox`, `%time`, `%timeit`, `%capture`, `%matplotlib`, `%load_ext` and
+`%autoreload` (so `%sh`, `%%bash`, `%sx`, `%%!`, `%pip`, `%env`, `%%writefile`, `%fs` and any magic not listed). A
+shell's arguments are not quoted (`curl -u user:password`), so the agent sends no text for such a cell. The rules
 are `DbxKeptText`, tested by `tests/Trailox.Agent.Tests/Fixtures/databricks-command-kept-vectors.json`.
 
 `<mask>` is 15 `regexp_replace` calls, in this order, each turning a secret into `<secret>`: a PEM private key (also
