@@ -7,7 +7,8 @@ title = "trailox-agent"
 useDefault = true
 
 [allowlist]
-description = "Fake secrets that test the Databricks command-text mask (agent 1.27.0). Every value is invented or a documented example."
+description = "Fake secrets that test the Databricks command-text mask (agent 1.27.0) and kept text (1.28.0). Every value is invented or a documented example."
 paths = [
   '''databricks-secret-mask-vectors\.json$''',
+  '''databricks-command-kept-vectors\.json$''',
 ]

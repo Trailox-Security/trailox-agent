@@ -145,23 +145,131 @@ public class DbxClusterStreamsTests
 
     /// <summary>
     /// The audit stream: commands, credentials and the Predictive Optimization principal's rows, in the window. A cell's text
-    /// and the response's two texts are masked in the SELECT; every other key of request_params is sent as recorded.
+    /// and the response's two texts are sent as their shape, and not at all for a shell cell; every other key of
+    /// request_params is sent as recorded.
     /// </summary>
     [Fact]
-    public void Cluster_audit_reads_three_kinds_of_row_and_masks_the_command_and_response_texts()
+    public void Cluster_audit_reads_three_kinds_of_row_and_sends_the_shape_of_the_command_and_response_texts()
     {
         var sql = DbxRawSelects.ClusterAudit(Endpoint(), 1000, 2000);
+        var shell = DbxKeptText.IsShellExpr("request_params['commandText']", "request_params['commandLanguage']");
 
-        Assert.StartsWith("SELECT * EXCEPT (request_params, response), transform_values(request_params, (k, v) -> if(k = 'commandText', regexp_replace(", sql);
-        Assert.Contains(DbxSecretMask.MaskExpr("v") + ", v)) AS request_params, named_struct('status_code', response.status_code, ", sql);
-        Assert.Contains("'error_message', " + DbxSecretMask.MaskExpr("response.error_message") + ", 'result', "
-                        + DbxSecretMask.MaskExpr("response.result") + ") AS response FROM system.access.audit WHERE ", sql);
+        Assert.StartsWith($"SELECT * EXCEPT (request_params, response), transform_values(request_params, (k, v) -> if(k = 'commandText', if({shell}, '', ", sql);
+        Assert.Contains(DbxKeptText.ShapeExpr("v") + "), v)) AS request_params, named_struct('status_code', response.status_code, ", sql);
+        Assert.Contains($"'error_message', if({shell}, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.error_message") + "), "
+                        + $"'result', if({shell}, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.result") + ")) AS response FROM system.access.audit WHERE ", sql);
+        // Every text is read through the mask: the shape starts with it.
+        Assert.StartsWith("regexp_replace(regexp_replace(regexp_replace(" + DbxSecretMask.MaskExpr("v") + ", ", DbxKeptText.ShapeExpr("v"));
         Assert.Contains("event_time > timestamp_micros(1000L) AND event_time <= timestamp_micros(2000L)", sql);
         Assert.Contains("(service_name IN ('notebook', 'jobs') AND action_name = 'runCommand')", sql);
         Assert.Contains("(service_name = 'unityCatalog' AND action_name IN ('generateTemporaryTableCredential', 'generateTemporaryVolumeCredential'))", sql);
         Assert.Contains("identity_metadata.run_as_display_name = 'Predictive Optimization Service Principal'", sql);
         Assert.Contains("identity_metadata.run_by_display_name = 'Predictive Optimization Service Principal'", sql);
         Assert.DoesNotContain("service_name = 'accounts'", sql);
+    }
+
+    // ------------------------------------------------------------------ the kept text ----
+
+    private static IReadOnlyList<(string Name, string Language, string Input, string Expected)> KeptVectors()
+    {
+        var path = Path.Combine(RepoRoot(), "tests", "Trailox.Agent.Tests", "Fixtures", "databricks-command-kept-vectors.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.GetProperty("vectors").EnumerateArray()
+            .Select(v => (v.GetProperty("name").GetString()!, v.GetProperty("language").GetString()!,
+                v.GetProperty("input").GetString()!, v.GetProperty("expected").GetString()!))
+            .ToArray();
+    }
+
+    /// <summary>The kept text as the workspace runs it, in .NET regexes: the shell test, then the mask and the shape rule.</summary>
+    private static string Kept(string language, string text)
+    {
+        if (DbxKeptText.ShellLanguages.Contains(language.ToLowerInvariant()) || Regex.IsMatch(text, DbxKeptText.ShellLinePattern))
+        {
+            return "";
+        }
+        var t = Regex.Replace(Mask(text), DbxKeptText.EscapePattern, "");
+        t = Regex.Replace(t, DbxKeptText.StringOrCommentPattern, "?");
+        return Regex.Replace(t, DbxKeptText.NumberPattern, "?");
+    }
+
+    public static IEnumerable<object[]> KeptVectorNames() => KeptVectors().Select(v => new object[] { v.Name });
+
+    /// <summary>🔴 ONE TEST PER VECTOR: a rule changed without its vectors fails here, by the vector's name.</summary>
+    [Theory]
+    [MemberData(nameof(KeptVectorNames))]
+    public void The_kept_text_of_each_vector_is_its_expected_text(string name)
+    {
+        var vector = KeptVectors().Single(v => v.Name == name);
+        Assert.Equal(vector.Expected, Kept(vector.Language, vector.Input));
+    }
+
+    /// <summary>Keeping kept text changes nothing: the shape of a shape is itself.</summary>
+    [Fact]
+    public void Keeping_kept_text_changes_nothing()
+    {
+        foreach (var vector in KeptVectors())
+        {
+            Assert.Equal(vector.Expected, Kept(vector.Language, vector.Expected));
+        }
+    }
+
+    [Fact]
+    public void No_fake_value_survives_the_kept_text()
+    {
+        foreach (var vector in KeptVectors())
+        {
+            Assert.DoesNotMatch("(?i)FAKE|E2e|admin|dapi0|ZmFr", vector.Expected);
+        }
+    }
+
+    /// <summary>
+    /// The SQL's three replacements are the ones the tests run, escaped for a Spark literal through Lit(): escapes, then
+    /// strings and comments, then numbers. The shell test reads the language and the lines, the rule escaped the same way.
+    /// </summary>
+    [Fact]
+    public void The_kept_text_sql_is_the_tested_rule()
+    {
+        Assert.Equal("regexp_replace(regexp_replace(regexp_replace(" + DbxSecretMask.MaskExpr("x") + ", "
+                     + DbxRawSelects.Lit(DbxKeptText.EscapePattern) + ", ''), " + DbxRawSelects.Lit(DbxKeptText.StringOrCommentPattern)
+                     + ", '?'), " + DbxRawSelects.Lit(DbxKeptText.NumberPattern) + ", '?')", DbxKeptText.ShapeExpr("x"));
+        Assert.Equal("(lower(COALESCE(lang, '')) IN ('shell', 'sh', 'bash') OR COALESCE(x, '') RLIKE "
+                     + DbxRawSelects.Lit(DbxKeptText.ShellLinePattern) + ")", DbxKeptText.IsShellExpr("x", "lang"));
+        Assert.DoesNotContain(@"\b", DbxKeptText.ShellLinePattern);
+        Assert.DoesNotContain(@"\s*", DbxKeptText.ShellLinePattern);
+    }
+
+    /// <summary>
+    /// ⚠ A CELL OF 200 KB OF BLANK LINES OR BANGS: the shell test runs over every cell on the customer's warehouse, so it
+    ///   must stay linear.
+    /// </summary>
+    [Fact]
+    public void The_shell_test_finishes_quickly_on_a_200_kb_cell()
+    {
+        foreach (var unit in new[] { "\n", " \n", "\r", "%s\n", "\t%%ba\n", "x!\n" })
+        {
+            var cell = string.Concat(Enumerable.Repeat(unit, 200_000 / unit.Length));
+            var regex = new Regex(DbxKeptText.ShellLinePattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+            Assert.Null(Record.Exception(() => regex.IsMatch(cell)));
+        }
+    }
+
+    /// <summary>
+    /// ⚠ A CELL OF 200 KB OF OPENERS WITH NO CLOSE (quotes, triple quotes, block comments, backslashes): the shape runs
+    ///   over every cell too, and each of its branches must end in one scan.
+    /// </summary>
+    [Fact]
+    public void The_shape_finishes_quickly_on_a_200_kb_cell()
+    {
+        var patterns = new[] { DbxKeptText.EscapePattern, DbxKeptText.StringOrCommentPattern, DbxKeptText.NumberPattern };
+        foreach (var unit in new[] { "'", "\"", "''", "\"\"", "'''x", "/*", "*/", "#", "-", "/", "\\", "1.", "x" })
+        {
+            var cell = "a = " + string.Concat(Enumerable.Repeat(unit, 200_000 / unit.Length));
+            foreach (var pattern in patterns)
+            {
+                var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+                Assert.Null(Record.Exception(() => regex.Replace(cell, "?")));
+            }
+        }
     }
 
     /// <summary>When the customer keeps statement text at home, a cell's text and the response's texts are not sent at all.</summary>

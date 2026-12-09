@@ -395,12 +395,20 @@ start there; the agent reads it again once a day, not at every probe, because it
 The agent changes two columns: `request_params`, only its `commandText` key (a cell's text), and `response`, only its
 `error_message` and `result` (a failed command's error can quote its cell):
 
-- when `storeRawQueryText` is true, the texts are masked in the workspace, inside the SELECT, before any row leaves:
-  `transform_values(request_params, (k, v) -> if(k = 'commandText', <mask>(v), v))` and
-  `named_struct('status_code', response.status_code, 'error_message', <mask>(response.error_message), 'result',
-  <mask>(response.result))`;
+- when `storeRawQueryText` is true, each text is sent as its shape, made in the workspace, inside the SELECT, before
+  any row leaves (from 1.28.0; 1.27.0 sent `<mask>(text)`):
+  `transform_values(request_params, (k, v) -> if(k = 'commandText', if(<shell>, '', <shape>(v)), v))` and
+  `named_struct('status_code', response.status_code, 'error_message', if(<shell>, NULL, <shape>(response.error_message)),
+  'result', if(<shell>, NULL, <shape>(response.result)))`;
 - when it is false, they are not sent: `map_filter(request_params, (k, v) -> k <> 'commandText')`, and `response` keeps
   only `status_code` (`error_message` and `result` are NULL).
+
+`<shape>(x)` is `<mask>(x)` with its backslash escapes removed, then every string (`"""..."""`, `'''...'''`, `"..."`,
+`'...'`) and every comment (`#`, `--` or `//` to the end of the line, `/* */`) becomes `?` in one left-to-right pass,
+then every number: `x = ("admin", 42)  # don't` is sent as `x = (?, ?)  ?`. `<shell>` is true for a shell cell: its
+`commandLanguage` is `shell`, `sh` or `bash`, or one of its lines starts with `%sh`, `%%bash`, `%system`, `%script`,
+`%pip`, `%conda`, `%env`, `%set_env`, `%%writefile` or `!`. A shell's arguments are not quoted (`curl -u user:password`), so the agent sends no text for such a cell. The rules
+are `DbxKeptText`, tested by `tests/Trailox.Agent.Tests/Fixtures/databricks-command-kept-vectors.json`.
 
 `<mask>` is 15 `regexp_replace` calls, in this order, each turning a secret into `<secret>`: a PEM private key (also
 one cut off before its END line), the password in `scheme://user:password@`, a bearer token, a JWT, a Databricks

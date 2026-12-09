@@ -102,22 +102,26 @@ public static class DbxRawSelects
     /// row of Databricks' Predictive Optimization principal, whose id differs per account and is known only by its rows.
     /// </summary>
     /// <remarks>
-    /// 🔴 THE ONE TRANSFORMATION: request_params.commandText, a cell's text, is masked here, in the workspace
-    ///    (<see cref="DbxSecretMask"/>), and is not selected at all when the customer keeps statement text at home. Every
-    ///    other column, and every other key of request_params, is sent as Databricks recorded it.
+    /// 🔴 THE ONE TRANSFORMATION: request_params.commandText, a cell's text, is sent as its shape here, in the workspace
+    ///    (<see cref="DbxKeptText"/>: masked, then every quoted value and number to '?'; nothing for a shell cell), and is
+    ///    not selected at all when the customer keeps statement text at home. Every other column, and every other key of
+    ///    request_params, is sent as Databricks recorded it.
     /// ⚠ request_params comes last: Databricks SQL has no SELECT * REPLACE. Rows are sent keyed by column name, so the
     ///   order does not matter.
     /// </remarks>
     public static string ClusterAudit(EndpointConfig endpoint, long startMicros, long endMicros)
     {
+        var shell = DbxKeptText.IsShellExpr("request_params['commandText']", "request_params['commandLanguage']");
         var parameters = endpoint.StoreRawQueryText
-            ? $"transform_values(request_params, (k, v) -> if(k = 'commandText', {DbxSecretMask.MaskExpr("v")}, v))"
+            ? $"transform_values(request_params, (k, v) -> if(k = 'commandText', if({shell}, '', {DbxKeptText.ShapeExpr("v")}), v))"
             : "map_filter(request_params, (k, v) -> k <> 'commandText')";
         // A failed command's error_message can quote its cell (an exception showing the line), so the response's two
-        // texts follow the command text: masked when text is kept, not sent when it is not. status_code is sent as is.
+        // texts follow the command text: its shape when text is kept and the cell is not a shell cell, else not sent.
+        // status_code is sent as is.
         var response = endpoint.StoreRawQueryText
             ? "named_struct('status_code', response.status_code, "
-              + $"'error_message', {DbxSecretMask.MaskExpr("response.error_message")}, 'result', {DbxSecretMask.MaskExpr("response.result")})"
+              + $"'error_message', if({shell}, CAST(NULL AS STRING), {DbxKeptText.ShapeExpr("response.error_message")}), "
+              + $"'result', if({shell}, CAST(NULL AS STRING), {DbxKeptText.ShapeExpr("response.result")}))"
             : "named_struct('status_code', response.status_code, 'error_message', CAST(NULL AS STRING), 'result', CAST(NULL AS STRING))";
         return $"SELECT * EXCEPT (request_params, response), {parameters} AS request_params, {response} AS response FROM system.access.audit "
                + $"WHERE {Window("event_time", startMicros, endMicros)} AND ({ClusterCommand} OR {ClusterCredential} OR {PlatformRow})";

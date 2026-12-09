@@ -3,7 +3,8 @@ namespace Trailox.Agent.Engines.Databricks;
 /// <summary>
 /// The secret mask for notebook and job command text (agent 1.27.0, the <c>cluster_audit</c> stream). Databricks records a
 /// cell's text in full, a secret pasted into it included, so the agent masks it in the workspace, inside the SELECT,
-/// before any row leaves: <c>commandText</c> reaches Trailox masked, or not at all when the source keeps no raw text.
+/// before any row leaves. From 1.28.0 the masked text is then reduced to its shape (<see cref="DbxKeptText"/>), so
+/// <c>commandText</c> reaches Trailox as a shape, or not at all for a shell cell or when the source keeps no raw text.
 /// </summary>
 /// <remarks>
 /// 🔴 CHECKED BY A VECTORS FILE: tests/Trailox.Agent.Tests/Fixtures/databricks-secret-mask-vectors.json holds each input

@@ -1,0 +1,269 @@
+{
+  "comment": "The command text that is kept. A shell cell keeps '' (commandLanguage shell, sh or bash, or a line that starts with %sh, %%bash, %system, %script, %pip, %conda, %env, %set_env, %%writefile or !). Any other cell is masked (databricks-secret-mask-vectors.json), its backslash escapes are removed, every string and comment becomes ? in one left-to-right pass, and every number becomes ?. Fake values only.",
+  "vectors": [
+    {
+      "name": "sql_literals",
+      "language": "sql",
+      "input": "SELECT * FROM main.sales.orders WHERE id = 42 AND region = 'emea' AND price > 9.95",
+      "expected": "SELECT * FROM main.sales.orders WHERE id = ? AND region = ? AND price > ?"
+    },
+    {
+      "name": "sql_digits_in_names_fold_too",
+      "language": "sql",
+      "input": "SELECT col1 FROM t2",
+      "expected": "SELECT col? FROM t?"
+    },
+    {
+      "name": "sql_not_equal_is_not_a_shell_line",
+      "language": "sql",
+      "input": "SELECT * FROM t WHERE a != 'x'",
+      "expected": "SELECT * FROM t WHERE a != ?"
+    },
+    {
+      "name": "sql_set_unquoted_secret",
+      "language": "sql",
+      "input": "SET spark.hadoop.fs.s3a.secret.key=E2eFakeSecretValue0000",
+      "expected": "SET spark.hadoop.fs.s?a.secret.key=<secret>"
+    },
+    {
+      "name": "python_positional_credentials",
+      "language": "python",
+      "input": "creds = (\"admin\", \"FAKEVALpy1\")\nprint(len(creds))",
+      "expected": "creds = (?, ?)\nprint(len(creds))"
+    },
+    {
+      "name": "python_keyword_password",
+      "language": "python",
+      "input": "password = 'E2e-not-a-real-pass'",
+      "expected": "password = <secret>"
+    },
+    {
+      "name": "python_token_concatenated",
+      "language": "python",
+      "input": "token = 'dapi' + '00000000000000000000000000000000'",
+      "expected": "token = <secret> + ?"
+    },
+    {
+      "name": "python_jdbc_url_password",
+      "language": "python",
+      "input": "conn = 'jdbc:postgresql://e2euser:E2eFakePw@db.example.invalid:5432/x'",
+      "expected": "conn = ?"
+    },
+    {
+      "name": "python_header_dict",
+      "language": "python",
+      "input": "headers = {\"Authorization\": \"Basic ZmFrZTpmYWtl\", \"X-Api-Key\": \"fake-key-0000\"}",
+      "expected": "headers = {?: ?, ?: ?}"
+    },
+    {
+      "name": "python_double_quotes_hold_an_apostrophe",
+      "language": "python",
+      "input": "print(\"it's fine\")",
+      "expected": "print(?)"
+    },
+    {
+      "name": "python_single_quotes_hold_double_quotes",
+      "language": "python",
+      "input": "msg = 'say \"hi\"'",
+      "expected": "msg = ?"
+    },
+    {
+      "name": "python_triple_quoted_string",
+      "language": "python",
+      "input": "q = \"\"\"SELECT *\nFROM t WHERE k = 'FAKEVAL'\"\"\"",
+      "expected": "q = ?"
+    },
+    {
+      "name": "python_f_string",
+      "language": "python",
+      "input": "spark.sql(f\"SELECT * FROM {tbl} WHERE d > '2026-01-01'\")",
+      "expected": "spark.sql(f?)"
+    },
+    {
+      "name": "python_no_values_is_unchanged",
+      "language": "python",
+      "input": "df = spark.read.table(src)\ndisplay(df)",
+      "expected": "df = spark.read.table(src)\ndisplay(df)"
+    },
+    {
+      "name": "python_run_magic_keeps_its_shape",
+      "language": "python",
+      "input": "%run ./helpers/setup_2",
+      "expected": "%run ./helpers/setup_?"
+    },
+    {
+      "name": "scala_map",
+      "language": "scala",
+      "input": "val opts = Map(\"user\" -> \"admin\", \"pass\" -> \"FAKEVALsc1\")\nprintln(opts.size)",
+      "expected": "val opts = Map(? -> ?, ? -> ?)\nprintln(opts.size)"
+    },
+    {
+      "name": "shell_language_keeps_nothing",
+      "language": "shell",
+      "input": "export E2E_DB_PASS=FAKEVALsh1\nmysql -uroot -pFAKEVALsh1 -e 'select 1'",
+      "expected": ""
+    },
+    {
+      "name": "shell_language_any_case",
+      "language": "Shell",
+      "input": "curl -u admin:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "sh_magic_in_a_python_cell",
+      "language": "python",
+      "input": "%sh\nexport E2E_DB_PASS=FAKEVALsh1",
+      "expected": ""
+    },
+    {
+      "name": "sh_magic_after_a_comment_line",
+      "language": "python",
+      "input": "# setup\n%sh ls /tmp",
+      "expected": ""
+    },
+    {
+      "name": "bash_cell_magic",
+      "language": "python",
+      "input": "%%bash\naws configure set aws_secret_access_key FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "bang_line",
+      "language": "python",
+      "input": "!curl -u admin:FAKEVALsh2 https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "bang_line_indented_after_code",
+      "language": "python",
+      "input": "x = 1\n  !echo FAKEVALsh2",
+      "expected": ""
+    },
+    {
+      "name": "pip_magic",
+      "language": "python",
+      "input": "%pip install --index-url https://e2euser:FAKEPASS@pypi.example.invalid/simple pkg==1.2",
+      "expected": ""
+    },
+    {
+      "name": "conda_magic",
+      "language": "python",
+      "input": "%conda install numpy",
+      "expected": ""
+    },
+    {
+      "name": "system_magic",
+      "language": "python",
+      "input": "%system echo FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "bang_inside_a_line_is_not_a_shell_line",
+      "language": "python",
+      "input": "flag = not x  # !important",
+      "expected": "flag = not x  ?"
+    },
+    {
+      "name": "comment_apostrophe_python",
+      "language": "python",
+      "input": "# don't hardcode this\ncreds = ('FAKEVALuser', 'FAKEVALpw')",
+      "expected": "?\ncreds = (?, ?)"
+    },
+    {
+      "name": "comment_apostrophe_sql",
+      "language": "sql",
+      "input": "-- customer's orders\nSELECT * FROM t WHERE name = 'FAKEVALname' AND city = 'FAKEVALcity'",
+      "expected": "?\nSELECT * FROM t WHERE name = ? AND city = ?"
+    },
+    {
+      "name": "block_comment_apostrophe",
+      "language": "sql",
+      "input": "/* don't run twice */ SELECT * FROM t WHERE k = 'FAKEVAL'",
+      "expected": "? SELECT * FROM t WHERE k = ?"
+    },
+    {
+      "name": "scala_line_comment_apostrophe",
+      "language": "scala",
+      "input": "// it's the prod one\nval p = \"FAKEVAL\"",
+      "expected": "?\nval p = ?"
+    },
+    {
+      "name": "escaped_quote_in_a_string",
+      "language": "python",
+      "input": "x = 'a\\'b' + 'FAKEVAL'",
+      "expected": "x = ? + ?"
+    },
+    {
+      "name": "escaped_double_quote_in_a_string",
+      "language": "python",
+      "input": "x = \"a\\\"b\" + \"FAKEVAL\"",
+      "expected": "x = ? + ?"
+    },
+    {
+      "name": "unclosed_string_runs_to_the_end",
+      "language": "python",
+      "input": "x = 'FAKEVAL\ny = 2",
+      "expected": "x = ?"
+    },
+    {
+      "name": "hash_inside_a_string_is_the_string",
+      "language": "python",
+      "input": "url = \"http://h/#frag\" + 'FAKEVAL'",
+      "expected": "url = ? + ?"
+    },
+    {
+      "name": "floor_division_loses_the_line",
+      "language": "python",
+      "input": "n = a // 2\nm = b",
+      "expected": "n = a ?\nm = b"
+    },
+    {
+      "name": "env_magic",
+      "language": "python",
+      "input": "%env DB_PASS=FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "set_env_magic",
+      "language": "python",
+      "input": "%set_env DB_PASS FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "writefile_magic",
+      "language": "python",
+      "input": "%%writefile /root/.netrc\nmachine h login u password FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "bang_after_a_bare_carriage_return",
+      "language": "python",
+      "input": "x = 1\r!mysql -pFAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "sh_magic_after_a_tab",
+      "language": "python",
+      "input": "\t%sh ls",
+      "expected": ""
+    },
+    {
+      "name": "docstring_with_an_odd_apostrophe",
+      "language": "python",
+      "input": "def f():\n    \"\"\"Don't log it.\"\"\"\n    return 'FAKEVAL'",
+      "expected": "def f():\n    ?\n    return ?"
+    },
+    {
+      "name": "triple_single_quotes_with_one_inside",
+      "language": "python",
+      "input": "q = '''x 'FAKEVAL y'''",
+      "expected": "q = ?"
+    },
+    {
+      "name": "triple_quoted_sql",
+      "language": "python",
+      "input": "spark.sql(\"\"\"SELECT * FROM t WHERE name = 'FAKEVAL'\"\"\")",
+      "expected": "spark.sql(?)"
+    }
+  ]
+}

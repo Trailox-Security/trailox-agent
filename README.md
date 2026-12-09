@@ -242,10 +242,12 @@ A Unity Catalog workspace, through the SQL Statement Execution API over HTTPS.
   all-purpose or job clusters, so the agent also reads, from the same audit and lineage tables, the
   notebook and job commands (verbose audit logs only), the table and volume credentials, and the
   lineage rows that carry no statement. A command's text, and the error a failed command returns, are
-  masked in the workspace before they leave: values that a known name (`password`, `token`, `secret`,
-  ...) or a known shape (a private key, a Databricks, AWS, GitHub or Slack token) marks as secret
-  become `<secret>`. With `storeRawQueryText: false` the query removes both in the workspace, so
-  neither is sent. Trailox
+  sent only as their shape, made in the workspace before they leave: values that a known name
+  (`password`, `token`, `secret`, ...) or a known shape (a private key, a Databricks, AWS, GitHub or
+  Slack token) marks as secret become `<secret>`, then every quoted string, every comment and every
+  number becomes `?` (from 1.28.0). A shell cell (`%sh`, `!command`, `%pip`, `%env`, ...) sends no
+  text at all. With
+  `storeRawQueryText: false` the query removes both in the workspace, so neither is sent. Trailox
   asks for this work only with the sign-ins, so `collectSessionLog: false` turns it off too. No new
   grant is needed. See [docs/PROTOCOL.md](docs/PROTOCOL.md) 6b.
 - **Who reaches each table (from 1.20.0):** once a day the agent also reads:
