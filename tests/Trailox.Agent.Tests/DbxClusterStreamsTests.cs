@@ -152,12 +152,18 @@ public class DbxClusterStreamsTests
     public void Cluster_audit_reads_three_kinds_of_row_and_sends_the_shape_of_the_command_and_response_texts()
     {
         var sql = DbxRawSelects.ClusterAudit(Endpoint(), 1000, 2000);
-        var shell = DbxKeptText.IsShellExpr("request_params['commandText']", "request_params['commandLanguage']");
+        const string text = "request_params['commandText']";
+        const string language = "request_params['commandLanguage']";
 
-        Assert.StartsWith($"SELECT * EXCEPT (request_params, response), transform_values(request_params, (k, v) -> if(k = 'commandText', if({shell}, '', ", sql);
-        Assert.Contains(DbxKeptText.ShapeExpr("v") + "), v)) AS request_params, named_struct('status_code', response.status_code, ", sql);
-        Assert.Contains($"'error_message', if({shell}, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.error_message") + "), "
-                        + $"'result', if({shell}, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.result") + ")) AS response FROM system.access.audit WHERE ", sql);
+        Assert.StartsWith("SELECT * EXCEPT (request_params, response, cmd_shape, cmd_shell), "
+                          + "transform_values(request_params, (k, v) -> if(k = 'commandText', if(cmd_shell, '', cmd_shape), v)) AS request_params, "
+                          + "named_struct('status_code', response.status_code, "
+                          + "'error_message', if(cmd_shell, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.error_message") + "), "
+                          + "'result', if(cmd_shell, CAST(NULL AS STRING), " + DbxKeptText.ShapeExpr("response.result") + ")) AS response "
+                          + "FROM (SELECT *, (" + DbxKeptText.IsShellExpr(text, language) + " OR " + DbxKeptText.IPythonEscapeExpr("cmd_shape", language)
+                          + ") AS cmd_shell FROM (SELECT *, " + DbxKeptText.ShapeExpr($"COALESCE({text}, '')") + " AS cmd_shape "
+                          + "FROM (SELECT * FROM system.access.audit WHERE ", sql);
+        Assert.EndsWith(") cluster_rows) shaped_rows) decided_rows", sql);
         // Every text is read through the mask: the shape starts with it.
         Assert.StartsWith("regexp_replace(regexp_replace(regexp_replace(" + DbxSecretMask.MaskExpr("v") + ", ", DbxKeptText.ShapeExpr("v"));
         Assert.Contains("event_time > timestamp_micros(1000L) AND event_time <= timestamp_micros(2000L)", sql);
@@ -186,14 +192,15 @@ public class DbxClusterStreamsTests
         var lang = language.ToLowerInvariant();
         if (DbxKeptText.ShellLanguages.Contains(lang)
             || Regex.IsMatch(text, DbxKeptText.ShellLinePattern)
-            || (lang == "python" && Regex.IsMatch(text, DbxKeptText.PythonShellAssignmentPattern))
+            || Regex.IsMatch(text, DbxKeptText.KeptMagicArgumentsPattern)
             || Regex.Matches(text, DbxKeptText.MagicPattern).Any(m => !DbxKeptText.KeptMagics.Contains(m.Groups[1].Value.ToLowerInvariant())))
         {
             return "";
         }
-        var t = Regex.Replace(Mask(text), DbxKeptText.EscapePattern, "");
+        var t = Regex.Replace(Mask(text), DbxKeptText.EscapePattern, "?");
         t = Regex.Replace(t, DbxKeptText.StringOrCommentPattern, "?");
-        return Regex.Replace(t, DbxKeptText.NumberPattern, "?");
+        t = Regex.Replace(t, DbxKeptText.NumberPattern, "?");
+        return !DbxKeptText.NotIPythonLanguages.Contains(lang) && Regex.IsMatch(t, DbxKeptText.IPythonEscapePattern) ? "" : t;
     }
 
     public static IEnumerable<object[]> KeptVectorNames() => KeptVectors().Select(v => new object[] { v.Name });
@@ -234,35 +241,46 @@ public class DbxClusterStreamsTests
     public void The_kept_text_sql_is_the_tested_rule()
     {
         Assert.Equal("regexp_replace(regexp_replace(regexp_replace(" + DbxSecretMask.MaskExpr("x") + ", "
-                     + DbxRawSelects.Lit(DbxKeptText.EscapePattern) + ", ''), " + DbxRawSelects.Lit(DbxKeptText.StringOrCommentPattern)
+                     + DbxRawSelects.Lit(DbxKeptText.EscapePattern) + ", '?'), " + DbxRawSelects.Lit(DbxKeptText.StringOrCommentPattern)
                      + ", '?'), " + DbxRawSelects.Lit(DbxKeptText.NumberPattern) + ", '?')", DbxKeptText.ShapeExpr("x"));
         Assert.Equal("(lower(COALESCE(lang, '')) IN ('shell', 'sh', 'bash') "
                      + "OR COALESCE(x, '') RLIKE " + DbxRawSelects.Lit(DbxKeptText.ShellLinePattern) + " "
-                     + "OR (lower(COALESCE(lang, '')) = 'python' AND COALESCE(x, '') RLIKE " + DbxRawSelects.Lit(DbxKeptText.PythonShellAssignmentPattern) + ") "
+                     + "OR COALESCE(x, '') RLIKE " + DbxRawSelects.Lit(DbxKeptText.KeptMagicArgumentsPattern) + " "
                      + "OR exists(regexp_extract_all(COALESCE(x, ''), " + DbxRawSelects.Lit(DbxKeptText.MagicPattern) + ", 1), "
                      + "magic -> lower(magic) NOT IN ('run', 'sql', 'python', 'scala', 'r', 'md', 'md-sandbox', 'time', 'timeit', "
                      + "'capture', 'matplotlib', 'load_ext', 'autoreload')))", DbxKeptText.IsShellExpr("x", "lang"));
+        Assert.Equal("(lower(COALESCE(lang, '')) NOT IN ('scala', 'r', 'sql') AND s RLIKE " + DbxRawSelects.Lit(DbxKeptText.IPythonEscapePattern) + ")",
+            DbxKeptText.IPythonEscapeExpr("s", "lang"));
         foreach (var pattern in ShellPatterns)
         {
             Assert.DoesNotContain(@"\b", pattern);
             Assert.DoesNotContain(@"\s*", pattern);
+            Assert.DoesNotContain("(?=", pattern);
+            Assert.DoesNotContain("(?!", pattern);
+            Assert.DoesNotContain("(?<", pattern);
         }
         // The magic name is the pattern's one group: regexp_extract_all(..., 1) reads it.
         Assert.Equal(2, new Regex(DbxKeptText.MagicPattern).GetGroupNumbers().Length);
         Assert.All(DbxKeptText.KeptMagics, m => Assert.Equal(m.ToLowerInvariant(), m));
+        // The indent after a line start holds no character that also starts a line, or a run of them is rescanned from each.
+        Assert.EndsWith(@"])[ \t]*", DbxKeptText.LineStartPattern);
     }
 
     private static readonly string[] ShellPatterns =
-        { DbxKeptText.ShellLinePattern, DbxKeptText.PythonShellAssignmentPattern, DbxKeptText.MagicPattern };
+        { DbxKeptText.ShellLinePattern, DbxKeptText.MagicPattern, DbxKeptText.KeptMagicArgumentsPattern, DbxKeptText.IPythonEscapePattern };
 
     /// <summary>
-    /// ⚠ A CELL OF 200 KB OF BLANK LINES, BANGS, MAGICS OR NAME LISTS: the shell test runs over every cell on the
-    ///   customer's warehouse, so it must stay linear.
+    /// ⚠ A CELL OF 200 KB OF BLANK LINES, BANGS, MAGICS, LINE ENDS OR NAME LISTS: the shell test runs over every cell on
+    ///   the customer's warehouse, so it must stay linear.
     /// </summary>
     [Fact]
     public void The_shell_test_finishes_quickly_on_a_200_kb_cell()
     {
-        foreach (var unit in new[] { "\n", " \n", "\r", "%s\n", "\t%%ba\n", "x!\n", "%", "\n%", "a, ", "\na =", "a b " })
+        foreach (var unit in new[]
+                 {
+                     "\n", " \n", "\r", "%s\n", "\t%%ba\n", "x!\n", "%", "\n%", "a, ", "\na =", "a b ",
+                     "\f", "\f \t", "\v", "\u0085", "\u2028 ", "\n ", "\n%time ", "\n%run ", "= ", "=\f", "!", " ", "\n ,",
+                 })
         {
             var cell = string.Concat(Enumerable.Repeat(unit, 200_000 / unit.Length));
             foreach (var pattern in ShellPatterns)

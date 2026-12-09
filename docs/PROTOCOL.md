@@ -396,21 +396,33 @@ The agent changes two columns: `request_params`, only its `commandText` key (a c
 `error_message` and `result` (a failed command's error can quote its cell):
 
 - when `storeRawQueryText` is true, each text is sent as its shape, made in the workspace, inside the SELECT, before
-  any row leaves (from 1.28.0; 1.27.0 sent `<mask>(text)`):
-  `transform_values(request_params, (k, v) -> if(k = 'commandText', if(<shell>, '', <shape>(v)), v))` and
-  `named_struct('status_code', response.status_code, 'error_message', if(<shell>, NULL, <shape>(response.error_message)),
-  'result', if(<shell>, NULL, <shape>(response.result)))`;
+  any row leaves (from 1.28.0; 1.27.0 sent `<mask>(text)`). Two inner queries add `cmd_shape`, which is
+  `<shape>(COALESCE(request_params['commandText'], ''))`, and then `cmd_shell`, which is `<shell>`. Neither column is
+  sent. The outer query sends
+  `transform_values(request_params, (k, v) -> if(k = 'commandText', if(cmd_shell, '', cmd_shape), v))` and
+  `named_struct('status_code', response.status_code, 'error_message', if(cmd_shell, NULL, <shape>(response.error_message)),
+  'result', if(cmd_shell, NULL, <shape>(response.result)))`;
 - when it is false, they are not sent: `map_filter(request_params, (k, v) -> k <> 'commandText')`, and `response` keeps
   only `status_code` (`error_message` and `result` are NULL).
 
-`<shape>(x)` is `<mask>(x)` with its backslash escapes removed, then every string (`"""..."""`, `'''...'''`, `"..."`,
-`'...'`) and every comment (`#`, `--` or `//` to the end of the line, `/* */`) becomes `?` in one left-to-right pass,
-then every number: `x = ("admin", 42)  # don't` is sent as `x = (?, ?)  ?`. `<shell>` is true for a cell that sends no
-text: its `commandLanguage` is `shell`, `sh` or `bash`; one of its lines starts with `!`; in a `python` cell, a line
-assigns a shell's output (`files = !ls`); or one of its lines starts with a magic other than `%run`, `%sql`,
-`%python`, `%scala`, `%r`, `%md`, `%md-sandbox`, `%time`, `%timeit`, `%capture`, `%matplotlib`, `%load_ext` and
-`%autoreload` (so `%sh`, `%%bash`, `%sx`, `%%!`, `%pip`, `%env`, `%%writefile`, `%fs` and any magic not listed). A
-shell's arguments are not quoted (`curl -u user:password`), so the agent sends no text for such a cell. The rules
+`<shape>(x)` is `<mask>(x)` with each backslash escape changed to `?`. Then every backquoted name (`` `a` ``), string
+(`"""..."""`, `'''...'''`, `"..."`, `'...'`) and comment (`#`, `--` or `//` to the end of the line, `/* */`) becomes `?`
+in one left-to-right pass, and then every number: `x = ("admin", 42)  # don't` is sent as `x = (?, ?)  ?`. `<shell>` is
+true for a cell that sends no text. These are the conditions:
+
+- its `commandLanguage` is `shell`, `sh` or `bash`;
+- one of its lines starts with `!`;
+- one of its lines starts with a magic other than `%run`, `%sql`, `%python`, `%scala`, `%r`, `%md`, `%md-sandbox`,
+  `%time`, `%timeit`, `%capture`, `%matplotlib`, `%load_ext` and `%autoreload` (so `%sh`, `%%bash`, `%sx`, `%%!`,
+  `%pip`, `%env`, `%%writefile`, `%fs` and any magic not listed);
+- a `%time` or `%timeit` line holds a `!` or `%`, or a `%run` line holds a `$` or `=`;
+- when its `commandLanguage` is not `scala`, `r` or `sql`: its shape still holds a `!` that is not `!=`
+  (`files = !ls`, `self.out = !cmd`), a `%` right after `=` (`x = %sx cmd`), or a line that starts with `,` or `;`
+  (IPython's autoquote).
+
+A line starts after a `\n` and after each other character that Python ends a line at (`\r`, `\v`, `\f`, `\x1c`-`\x1e`,
+`\x85`, U+2028, U+2029). A shell's arguments are not quoted (`curl -u user:password`), so the agent sends no text for
+such a cell. The rules
 are `DbxKeptText`, tested by `tests/Trailox.Agent.Tests/Fixtures/databricks-command-kept-vectors.json`.
 
 `<mask>` is 15 `regexp_replace` calls, in this order, each turning a secret into `<secret>`: a PEM private key (also

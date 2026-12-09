@@ -1,5 +1,5 @@
 {
-  "comment": "The command text that is kept. A shell cell keeps '': its commandLanguage is shell, sh or bash, a line starts with !, a python line assigns a shell's output (x = !cmd), or a line starts with a magic other than %run, %sql, %python, %scala, %r, %md, %md-sandbox, %time, %timeit, %capture, %matplotlib, %load_ext and %autoreload. Any other cell is masked (databricks-secret-mask-vectors.json), its backslash escapes are removed, every string and comment becomes ? in one left-to-right pass, and every number becomes ?. Fake values only.",
+  "comment": "The command text that is kept. A shell cell keeps '': its commandLanguage is shell, sh or bash; a line starts with !; a line starts with a magic other than %run, %sql, %python, %scala, %r, %md, %md-sandbox, %time, %timeit, %capture, %matplotlib, %load_ext and %autoreload; a %time or %timeit line holds ! or %, or a %run line holds an argument ($ or =). A line starts after \\n, \\r, \\v, \\f, \\x1c-\\x1e, \\x85, \\u2028 or \\u2029, where IPython splits a cell. Any other cell is masked (databricks-secret-mask-vectors.json), each backslash escape becomes ?, every string, comment and backquoted name becomes ? in one left-to-right pass, and every number becomes ?. A cell that is not Scala, R or SQL keeps '' too when that shape still holds an IPython escape: a ! that is not !=, a % right after =, or a line that starts with , or ;. Fake values only.",
   "vectors": [
     {
       "name": "sql_literals",
@@ -350,10 +350,124 @@
       "expected": "SELECT ? FROM t WHERE p = ?"
     },
     {
-      "name": "backquoted_names_stay",
+      "name": "backquoted_names_become_marks",
       "language": "sql",
       "input": "SELECT * FROM `my-cat`.`s`.`t` WHERE x = 'FAKEVAL'",
-      "expected": "SELECT * FROM `my-cat`.`s`.`t` WHERE x = ?"
+      "expected": "SELECT * FROM ?.?.? WHERE x = ?"
+    },
+    {
+      "name": "backquoted_name_then_a_quoted_backquote",
+      "language": "sql",
+      "input": "SELECT `a`, '`' || 'FAKEVAL'",
+      "expected": "SELECT ?, ? || ?"
+    },
+    {
+      "name": "backquote_inside_a_string",
+      "language": "sql",
+      "input": "SELECT `c` FROM t WHERE s = 'x`y FAKEVAL'",
+      "expected": "SELECT ? FROM t WHERE s = ?"
+    },
+    {
+      "name": "python_attribute_shell_assignment",
+      "language": "python",
+      "input": "self.out = !ls /secure/FAKEVALdir",
+      "expected": ""
+    },
+    {
+      "name": "python_subscript_shell_assignment",
+      "language": "python",
+      "input": "d['k'] = !curl -u u:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "python_magic_assignment",
+      "language": "python",
+      "input": "x = %sx cat /etc/FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "python_form_feed_before_a_bang",
+      "language": "python",
+      "input": "x = 1\f!curl -u u:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "python_line_separator_before_a_magic",
+      "language": "python",
+      "input": "x = 1 %sx cat FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "python_autoquote_call",
+      "language": "python",
+      "input": ",login admin FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "time_magic_with_a_shell",
+      "language": "python",
+      "input": "%time !curl -u u:FAKEVAL https://example.invalid",
+      "expected": ""
+    },
+    {
+      "name": "timeit_magic_with_a_magic",
+      "language": "python",
+      "input": "%timeit %sx cat FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "time_magic_with_code_keeps_its_shape",
+      "language": "python",
+      "input": "%time df = spark.table('FAKEVAL')",
+      "expected": "%time df = spark.table(?)"
+    },
+    {
+      "name": "run_magic_with_an_argument",
+      "language": "python",
+      "input": "%run ./etl $password=FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "run_magic_in_upper_case_with_an_argument",
+      "language": "python",
+      "input": "%RUN ./etl $user=FAKEVAL",
+      "expected": ""
+    },
+    {
+      "name": "python_not_equal_keeps_its_shape",
+      "language": "python",
+      "input": "if a != 'FAKEVAL':\n    b = 2",
+      "expected": "if a != ?:\n    b = ?"
+    },
+    {
+      "name": "python_percent_format_keeps_its_shape",
+      "language": "python",
+      "input": "q = \"SELECT * FROM t WHERE k = '%s'\" % 'FAKEVAL'",
+      "expected": "q = ? % ?"
+    },
+    {
+      "name": "python_modulo_keeps_its_shape",
+      "language": "python",
+      "input": "r = n % 7",
+      "expected": "r = n % ?"
+    },
+    {
+      "name": "sql_bang_is_not_an_ipython_escape",
+      "language": "sql",
+      "input": "SELECT * FROM t WHERE !(a > 1) AND k = 'FAKEVAL'",
+      "expected": "SELECT * FROM t WHERE !(a > ?) AND k = ?"
+    },
+    {
+      "name": "sql_leading_commas_keep_their_shape",
+      "language": "sql",
+      "input": "SELECT a\n     , b\n     , 'FAKEVAL' AS c\nFROM t",
+      "expected": "SELECT a\n     , b\n     , ? AS c\nFROM t"
+    },
+    {
+      "name": "escape_does_not_move_a_magic_to_a_line_start",
+      "language": "python",
+      "input": "\\x%sx cat notes.txt",
+      "expected": "?%sx cat notes.txt"
     }
   ]
 }
