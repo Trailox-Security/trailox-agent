@@ -982,11 +982,48 @@ one of these, by its level and the start of its message (English messages only):
 |---|---|
 | connection | `LOG` `connection received:`, `connection authenticated:`, `connection authorized:`, `replication connection authorized:`, `disconnection:`; from 1.24.0 Azure's `Microsoft Entra ID connection authorized:` (below) |
 | failure | any `FATAL` or `PANIC`, with its `DETAIL` |
-| DDL | `LOG` `statement: ...` (the simple protocol) and `execute <name>: ...` (the extended protocol) |
+| DDL | `LOG` `statement: ...` (the simple protocol) and `execute <name>: ...` (the extended protocol): the DDL at `log_statement = ddl`, and with `mod` or `all` the other statements the server logs |
 | pgaudit (from 1.14.0) | `LOG` `AUDIT: ...` of class `READ` or `WRITE`, grouped per minute (below) |
 
 Every other record is counted, not shipped. A record's `STATEMENT` is never shipped, nor the `DETAIL` of a DDL
 record (its parameters).
+
+**Statement text (from 1.29.0).** A `statement:` or `execute <name>:` record ships its text (`message`, passwords
+replaced) only when it is a schema statement. Any other one ships an empty `message`, its `command` and its shape
+(`detail`), as every such record does with `storeRawQueryText: false`. Before 1.29.0 each of them shipped its text.
+- A schema statement is what PostgreSQL logs at `log_statement = ddl`, told by the keyword it starts with: `CREATE`,
+  `ALTER` and `DROP` of any object, `GRANT`, `REVOKE`, `COMMENT`, `SECURITY` (`SECURITY LABEL`), `REASSIGN`
+  (`REASSIGN OWNED`), `IMPORT` (`IMPORT FOREIGN SCHEMA`), `REFRESH` (`REFRESH MATERIALIZED VIEW`) and `CLUSTER`.
+- It is an allow list: a text that starts with any other keyword, with none (a parenthesis, a quoted name) or that is
+  empty ships no text. So what the server logs only at `mod` (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`,
+  `COPY FROM`) or `all` (`SELECT`, `SET`, `CALL`, `DO`, `VACUUM`, `REINDEX`...) ships no text, and neither does what
+  it logs at `ddl` under another keyword: `SELECT ... INTO`, and an `EXPLAIN ANALYZE` of a `CREATE TABLE ... AS`. A
+  `PREPARE` and an `EXECUTE` are logged at the level of the statement they hold, a query or a write.
+- Comments in front are skipped, nested ones as PostgreSQL nests them: their words name no statement.
+- A client can send several statements as one text, and the server logs that text once, whole, when any one of them
+  is to be logged. The text ships only when every statement in it is a schema statement. A statement ends at a `;`
+  outside parentheses, strings, quoted names and comments. A function body written as `BEGIN ATOMIC ...; ... END`
+  reads as several statements, so it ships no text.
+- A text with a cut string, or with a plain string that holds a backslash and whose two possible ends differ (as
+  for the shape, below), ships no text: where its statements end cannot be told.
+- A text that the agent may read differently from PostgreSQL ships no text. Three places, each outside a string, a
+  quoted name and a comment's own text:
+  - a `--` comment with more text after a carriage return on its line. PostgreSQL ends the comment at a carriage
+    return or at a line feed; the agent reads it to the line feed, to remove passwords too. A carriage return that a
+    line feed follows, or that ends the text, changes nothing;
+  - white space other than a space, a tab, a line feed, a carriage return, a form feed or a vertical tab (a no-break
+    space, a line separator);
+  - a character outside ASCII that is no letter and no digit. PostgreSQL takes it as part of a name or of a
+    dollar-quote tag. So an unquoted name with a combining mark (a decomposed accent, a vowel sign of an Indic
+    script) or with a character outside the basic plane ships no text. A name of letters in any alphabet does.
+
+  This holds the text back only. The shape reads such a text as before: it drops what follows the carriage return
+  with the comment, and it takes a dollar-quoted string whose tag holds such a character (`$€$...$€$`) for names,
+  so that string's words ship in the shape as typed.
+- A schema statement's own values ship as typed, a query's among them: `CREATE TABLE t AS SELECT ... WHERE name =
+  '...'`, `CREATE MATERIALIZED VIEW`, a view's or a rule's definition, a column's default, a comment's text. The
+  query of a `CREATE TABLE ... AS` can itself be a write (`AS WITH d AS (DELETE ... RETURNING *) SELECT ...`) or an
+  `EXECUTE` with its arguments: those ship as typed too.
 
 **Azure's Microsoft Entra line** (from 1.24.0, `azure_files` and `azure_log_analytics` only). For a sign-in with a
 Microsoft Entra token, Azure Database for PostgreSQL writes a line of its own in the session, after `connection
@@ -1060,7 +1097,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 - `pg_log`: `application_name` is null for stderr, which carries it only on the connection line; `command` is the
   first keyword of a DDL statement and, for `CREATE`, `ALTER` and `DROP`, the kind of object; `message` and `detail`
   are cut at 262,144 characters, with `truncated` true; with `storeRawQueryText: false` a DDL record's `message` is
-  empty. From 1.19.0 a DDL record's `detail` is its statement's shape, as a pgaudit row's (below), with or without
+  empty, and from 1.29.0, with or without it, so is the `message` of a DDL record that is no schema statement
+  (above). From 1.19.0 a DDL record's `detail` is its statement's shape, as a pgaudit row's (below), with or without
   `storeRawQueryText`: the statement without its `statement:` or `execute <name>:` prefix, every string and number
   replaced by `?`, comments removed, cut at 16,384 characters (`truncated` true). The shape is of the statement as
   logged, so a password's string is masked with every other. The count row's `message` is JSON: `records`, `shipped`, `out_of_window`, `unreadable`, `counted` (per

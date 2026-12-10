@@ -218,7 +218,7 @@ public static class PgStatementShape
     /// A string that never ends (a cut text), or a plain string holding a backslash whose two readings end it at different
     /// quotes: the text after either end can be a value under the other, as in <c>('C:\', 'x')</c>.
     /// </summary>
-    private static bool Ambiguous(string sql, int i, PgPasswordRedactor.Token token)
+    internal static bool Ambiguous(string sql, int i, PgPasswordRedactor.Token token)
     {
         if (!token.Terminated)
         {

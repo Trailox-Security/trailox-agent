@@ -29,7 +29,8 @@ self-managed), and from 1.16.0
 - **PostgreSQL also reads log files:** the server log holds the sign-ins and the DDL, so the agent reads it,
   through the RDS API on Amazon RDS and Aurora or from the log directory on a self-managed server. It ships
   only the connection lines, failed sign-ins and DDL statements, with passwords replaced by `<redacted>`,
-  and counts the other lines. See [PostgreSQL](#postgresql).
+  and counts the other lines. A logged statement that is not DDL ships as its shape only, with every value
+  replaced by `?` (from 1.29.0). See [PostgreSQL](#postgresql).
 - **Oracle** text is changed before it ships too: every statement ships as its shape, with every string and number
   replaced by `?`, comments removed and passwords replaced by `<redacted>`, and reads, writes and procedure calls are
   counted per minute and group. Beside its `SELECT`s the agent runs `ALTER SESSION`, on its own session only. See
@@ -50,7 +51,8 @@ self-managed), and from 1.16.0
   also includes the audit settings and the agent's own limits.
 - **Statement text is optional.** With `storeRawQueryText: false` the text is never selected,
   so it never leaves the database. Snowflake and PostgreSQL still send each statement's shape, its text with
-  every value replaced by `?`.
+  every value replaced by `?`. On PostgreSQL (from 1.29.0) a statement in the server log ships its text only
+  when it is DDL, with `storeRawQueryText: true` too: any other logged statement ships its shape alone.
 - `excludedDatabases` is applied in the `SELECT` itself, and what it leaves out depends on the
   engine:
   - **ClickHouse:** statements that touch those databases. The catalog snapshot still lists them.
@@ -410,6 +412,26 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   1.19.0): its text with every string and number replaced by `?` and comments removed. With
   `storeRawQueryText: false` a DDL statement ships its command (`CREATE TABLE`) and its shape only, and the
   statement texts of `pg_stat_statements` are not read.
+  - **Only DDL ships its text from the log (from 1.29.0).** With `log_statement = mod` or `all` the server also
+    logs writes, or every statement. Such a statement (`INSERT`, `UPDATE`, `DELETE`, `SELECT`, `COPY`, `CALL`,
+    `DO`, `SET`...) ships its command and its shape only, whatever `storeRawQueryText` says: its strings and
+    numbers leave as `?`. Before 1.29.0 it shipped as typed, with passwords replaced.
+  - DDL is what PostgreSQL itself logs at `log_statement = ddl`, by the keyword a statement starts with: `CREATE`,
+    `ALTER` and `DROP` of any object, `GRANT`, `REVOKE`, `COMMENT`, `SECURITY LABEL`, `REASSIGN OWNED`,
+    `IMPORT FOREIGN SCHEMA`, `REFRESH MATERIALIZED VIEW` and `CLUSTER`. A statement that starts with any other
+    keyword ships no text. That goes for `SELECT ... INTO` a new table and `EXPLAIN ANALYZE CREATE TABLE ... AS`
+    too, which the server also logs at `ddl`.
+  - A client can send several statements as one text, and the server logs that text once, whole, when any one of
+    them is to be logged. It ships its text only when every statement in it is DDL: `CREATE TABLE ...; INSERT
+    ...` ships as a shape.
+  - Where the agent may read a text differently from PostgreSQL, the text ships as a shape too: a `--` comment
+    with more text after a carriage return on its line, white space that is not PostgreSQL's (a no-break
+    space), or, outside strings, quoted names and comments, a character outside ASCII that is no letter and no
+    digit. So DDL with an unquoted name that holds a combining mark ships no text. See
+    [docs/PROTOCOL.md](docs/PROTOCOL.md) for what the shape does with such a text.
+  - A DDL statement keeps its own values as typed, a query's too: `CREATE TABLE ... AS SELECT ... WHERE name =
+    '...'` (its query can also be a write in a `WITH`, or an `EXECUTE` with its arguments), a view's definition,
+    a column's default, a comment's text.
 - **Account:** a role with `LOGIN`, `CONNECTION LIMIT 2`, and membership in `pg_read_all_stats` and
   `pg_read_all_settings`, and nothing else. The agent's sessions run with `statement_timeout` 30 s,
   `lock_timeout` 1 s and read-only transactions, and use one connection at a time.

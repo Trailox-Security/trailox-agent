@@ -11,9 +11,10 @@ namespace Trailox.Agent.Engines.Postgres;
 /// The <c>pg_log</c> rows of one instance for one window [start, end). Each record belongs to the window by its own
 /// time. A record of a shipped kind (<see cref="PgRecordKinds.Shipped"/>) becomes a row, its text redacted and cut at
 /// <see cref="MaxTextChars"/>; a statement record also carries its shape (<see cref="PgStatementShape"/>) as its
-/// detail. pgaudit's READ and WRITE lines become statements, one row per minute and shape
-/// (<see cref="PgAuditGroups"/>). Every other record is only counted. One count row per instance and window closes the
-/// read: what was counted, what could not be read, and whether the log before the window's start was found.
+/// detail, and its text only when it is a schema statement (<see cref="PgSchemaStatement"/>). pgaudit's READ and WRITE
+/// lines become statements, one row per minute and shape (<see cref="PgAuditGroups"/>). Every other record is only
+/// counted. One count row per instance and window closes the read: what was counted, what could not be read, and
+/// whether the log before the window's start was found.
 /// </summary>
 /// <remarks>
 /// Reading stops at the first record <see cref="StopMarginMicros"/> past the window's end: records written in the same
@@ -70,6 +71,7 @@ public sealed class PgWindowReader
 
     /// <param name="shipText">
     /// The source's <c>storeRawQueryText</c>: when false, a statement record ships its command and shape, never its text.
+    /// When true, only a schema statement's text is shipped (<see cref="PgSchemaStatement"/>).
     /// </param>
     /// <param name="rows">The upload's pipe, flushed as rows build up; null when the rows go to memory.</param>
     /// <param name="english">
@@ -643,7 +645,8 @@ public sealed class PgWindowReader
         {
             var statement = PgRecordKinds.StatementText(r.Message);
             command = PgCommand.Of(statement);
-            message = _shipText ? Cut(PgPasswordRedactor.Redact(r.Message), ref truncated) : "";
+            // Only a schema statement's text leaves. Any other statement leaves as its command and shape, as with the text off.
+            message = _shipText && PgSchemaStatement.Is(statement) ? Cut(PgPasswordRedactor.Redact(r.Message), ref truncated) : "";
             // The DETAIL of a statement record is its bound values ("Parameters: $1 = ..."): never shipped. The column
             // carries the statement's shape instead, with or without the text, as a pgaudit row's message does.
             detail = Shape(statement, ref truncated);
