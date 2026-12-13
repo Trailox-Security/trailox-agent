@@ -32,7 +32,7 @@ public sealed class PgSessionMapTests : IDisposable
         var format = PgLineFormat.Of(prefix);
         sessions ??= new PgSessionMap(format);
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", Micros(from), Micros(to), true, new RowSink(buffer), prefix: format, sessions: sessions,
+        var reader = new PgWindowReader("db1", Micros(from), Micros(to), new RowSink(buffer), prefix: format, sessions: sessions,
             lines: directory, azureFile: azureFile);
         await reader.ReadAsync(directory, CancellationToken.None);
         reader.WriteCounts();
@@ -41,6 +41,9 @@ public sealed class PgSessionMapTests : IDisposable
     }
 
     private static string S(JsonElement row, string column) => row.GetProperty(column).ValueKind == JsonValueKind.Null ? "<null>" : row.GetProperty(column).ToString();
+
+    /// <summary>A row's text: its message, or a statement's shape (a statement ships no message).</summary>
+    private static string Text(JsonElement row) => S(row, "message") is { Length: > 0 } message ? message : S(row, "detail");
 
     private static JsonElement Counts(List<JsonElement> rows) => JsonDocument.Parse(rows.Last().GetProperty("message").GetString()!).RootElement.Clone();
 
@@ -85,7 +88,7 @@ public sealed class PgSessionMapTests : IDisposable
         Assert.All(shipped, r => Assert.NotEqual("", S(r, "user")));
         Assert.Equal(0, Counted(Counts(rows), "no_user"));
 
-        var ddl = shipped.Where(r => S(r, "message").StartsWith("statement: CREATE ROLE", StringComparison.Ordinal)).ToList();
+        var ddl = shipped.Where(r => S(r, "command") == "CREATE ROLE").ToList();
         Assert.Equal(2, ddl.Count);
         Assert.All(ddl, r => Assert.Equal(
             ("dbadmin", "postgres", "192.0.2.10", "52128", "setup-script", "6968c80d.423", "1059", "stderr"),
@@ -105,7 +108,7 @@ public sealed class PgSessionMapTests : IDisposable
         Assert.All(audit, r => Assert.Equal(("app_user", "postgres", "6968c811.425"), (S(r, "user"), S(r, "database"), S(r, "session_id"))));
 
         // Azure's own sessions are its superuser's.
-        Assert.Contains(shipped, r => S(r, "message").StartsWith("execute _p3: create table if not exists public.lsnmover", StringComparison.Ordinal)
+        Assert.Contains(shipped, r => Text(r).StartsWith("create table if not exists public.lsnmover", StringComparison.Ordinal)
             && S(r, "user") == "azuresu" && S(r, "database") == "azure_maintenance");
         Assert.All(shipped.Where(r => S(r, "message").StartsWith("disconnection:", StringComparison.Ordinal)), r => Assert.NotEqual("", S(r, "user")));
     }
@@ -193,13 +196,13 @@ public sealed class PgSessionMapTests : IDisposable
 
         var rows = (await ReadAsync(new PgLogDirectory(_dir), PgDefault, "2026-01-15 10:00:00", "2026-01-15 10:01:00", azureFile: false))
             .SkipLast(1).ToList();
-        JsonElement Row(string start) => rows.Single(r => S(r, "message").StartsWith(start, StringComparison.Ordinal));
+        JsonElement Row(string start) => rows.Single(r => Text(r).StartsWith(start, StringComparison.Ordinal));
 
-        var a = Row("statement: CREATE TABLE a ");
+        var a = Row("CREATE TABLE a ");
         Assert.Equal(("alice", "shop", "192.0.2.20", "40001", "psql"),
             (S(a, "user"), S(a, "database"), S(a, "remote_host"), S(a, "remote_port"), S(a, "application_name")));
-        Assert.Equal("", S(Row("statement: CREATE TABLE orphan"), "user"));
-        var b = Row("statement: CREATE TABLE b ");
+        Assert.Equal("", S(Row("CREATE TABLE orphan"), "user"));
+        var b = Row("CREATE TABLE b ");
         Assert.Equal(("bob", "crm", "192.0.2.21", ""), (S(b, "user"), S(b, "database"), S(b, "remote_host"), S(b, "application_name")));
         Assert.Equal("mallory", S(Row("password authentication failed"), "user"));
     }
@@ -222,7 +225,7 @@ public sealed class PgSessionMapTests : IDisposable
 
         var rows = await ReadAsync(new PgLogDirectory(_dir, probeBytes: 512), PgDefault, "2026-01-15 09:58:00", "2026-01-15 10:00:00", azureFile: false);
 
-        var drop = rows.Single(r => S(r, "message") == "statement: DROP TABLE old");
+        var drop = rows.Single(r => Text(r) == "DROP TABLE old");
         Assert.Equal(("carol", "shop"), (S(drop, "user"), S(drop, "database")));
         Assert.Equal(1, Counts(rows).GetProperty("look_backs").GetInt32());
     }
@@ -283,8 +286,8 @@ public sealed class PgSessionMapTests : IDisposable
 
         var rows = await ReadAsync(new PgLogDirectory(_dir), "%m [%p] %q%u@%d ", "2026-01-15 10:00:00", "2026-01-15 10:01:00", azureFile: false);
 
-        Assert.Equal(new[] { ("alice", "statement: CREATE TABLE notes AS SELECT 'x@y ERROR:  z' AS t") },
-            rows.SkipLast(1).Select(r => (S(r, "user"), S(r, "message"))));
+        Assert.Equal(new[] { ("alice", "CREATE TABLE notes AS SELECT ? AS t") },
+            rows.SkipLast(1).Select(r => (S(r, "user"), Text(r))));
         Assert.Equal(1, Counted(Counts(rows), "forged"));
     }
 
@@ -330,9 +333,9 @@ public sealed class PgSessionMapTests : IDisposable
         Assert.Equal(new[]
             {
                 ("connection authorized: user=mallory database=shop application_name=psql", "mallory"),
-                (deep, "mallory"),
+                ("CREATE TABLE notes AS SELECT ? AS t", "mallory"),
             },
-            rows.SkipLast(1).Select(r => (S(r, "message"), S(r, "user"))));
+            rows.SkipLast(1).Select(r => (Text(r), S(r, "user"))));
         Assert.Equal(3, Counted(Counts(rows), "forged"));
     }
 
@@ -352,7 +355,7 @@ public sealed class PgSessionMapTests : IDisposable
 
         var rows = await ReadAsync(new PgLogDirectory(_dir), "%m [%p] %q%u@%d ", "2026-01-15 10:00:00", "2026-01-15 10:01:00", azureFile: false);
 
-        Assert.Equal(new[] { ("alice", longDdl) }, rows.SkipLast(1).Select(r => (S(r, "user"), S(r, "message"))));
+        Assert.Equal(new[] { ("alice", "CREATE TABLE notes AS SELECT ? AS t") }, rows.SkipLast(1).Select(r => (S(r, "user"), Text(r))));
         Assert.Equal(1, Counted(Counts(rows), "forged"));
     }
 

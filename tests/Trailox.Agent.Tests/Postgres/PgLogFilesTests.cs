@@ -140,7 +140,7 @@ public class PgLogFilesTests : IDisposable
             Json(Day.AddHours(6).AddMinutes(20).AddSeconds(6), 6, "LOG", "statement: DROP TABLE b"),
             Json(Day.AddHours(6).AddMinutes(21), 7, "LOG", "statement: DROP TABLE c"));
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), shipText: true, new RowSink(buffer));
+        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), new RowSink(buffer));
 
         await reader.ReadAsync(new PgLogDirectory(_dir), CancellationToken.None);
         reader.WriteCounts();
@@ -157,7 +157,7 @@ public class PgLogFilesTests : IDisposable
     private async Task<JsonElement> CountsOf(long start, long end, int rotationMinutes = 10)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", start, end, shipText: true, new RowSink(buffer), rotationMinutes: rotationMinutes);
+        var reader = new PgWindowReader("db1", start, end, new RowSink(buffer), rotationMinutes: rotationMinutes);
         await reader.ReadAsync(new PgLogDirectory(_dir), CancellationToken.None);
         reader.WriteCounts();
         return JsonDocument.Parse(Rows(buffer)[^1].GetProperty("message").GetString()!).RootElement.Clone();
@@ -273,7 +273,7 @@ public class PgLogFilesTests : IDisposable
                 session: false, backend: "startup"));
         var directory = new PgLogDirectory(_dir);
         var listed = directory.List().OrderBy(f => f.Format == PgLogFormat.Stderr ? 0 : 1).ToList();
-        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), shipText: true, new RowSink(new ArrayBufferWriter<byte>()),
+        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), new RowSink(new ArrayBufferWriter<byte>()),
             rotationMinutes: 10);
 
         Assert.Equal(PgLogFormat.Stderr, listed[0].Format);
@@ -297,7 +297,7 @@ public class PgLogFilesTests : IDisposable
         Write("postgresql-2026-10-22_090000.json", Day.AddHours(9).AddMinutes(10),
             Json(Day.AddHours(9).AddMinutes(1), 1, "LOG", "statement: CREATE TABLE x (a int)"));
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), shipText: true, new RowSink(buffer));
+        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), new RowSink(buffer));
 
         await reader.ReadAsync(new PgLogDirectory(_dir), CancellationToken.None);
         reader.WriteCounts();
@@ -320,7 +320,7 @@ public class PgLogFilesTests : IDisposable
         Assert.NotNull(directory.Tail(file, 1 << 20, At(6, 10) - PgWindowReader.StopMarginMicros));
 
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), shipText: true, new RowSink(buffer));
+        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), new RowSink(buffer));
         await reader.ReadAsync(directory, CancellationToken.None);
         reader.WriteCounts();
 
@@ -354,7 +354,7 @@ public class PgLogFilesTests : IDisposable
         Write("postgresql-2026-10-22_061000.csv", Day.AddHours(6).AddMinutes(13), string.Join(',', fields));
         Write("postgresql-2026-10-22_061000.log", Day.AddHours(6).AddMinutes(13), "noise from a library");
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), shipText: true, new RowSink(buffer));
+        var reader = new PgWindowReader("db1", At(6, 10), At(6, 20), new RowSink(buffer));
 
         await reader.ReadAsync(new PgLogDirectory(_dir), CancellationToken.None);
 

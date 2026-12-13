@@ -95,10 +95,10 @@ public class RdsLogReaderTests
 
     private static Task NoDelay(TimeSpan _, CancellationToken __) => Task.CompletedTask;
 
-    private static async Task<(List<JsonElement> Rows, RdsLogReader Reader)> ReadAsync(FakeRds rds, DateTime start, DateTime end, bool shipText = true)
+    private static async Task<(List<JsonElement> Rows, RdsLogReader Reader)> ReadAsync(FakeRds rds, DateTime start, DateTime end)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        var window = new PgWindowReader("db1", Micros(start), Micros(end), shipText, new RowSink(buffer));
+        var window = new PgWindowReader("db1", Micros(start), Micros(end), new RowSink(buffer));
         var reader = new RdsLogReader(rds, "db1", callsPerSecond: 4, NoDelay);
         await window.ReadAsync(reader, CancellationToken.None);
         window.WriteCounts();
@@ -108,7 +108,7 @@ public class RdsLogReaderTests
     }
 
     private static string[] Ddl(List<JsonElement> rows) =>
-        rows.Where(r => r.GetProperty("command").GetString() == "CREATE TABLE").Select(r => r.GetProperty("message").GetString()!).ToArray();
+        rows.Where(r => r.GetProperty("command").GetString() == "CREATE TABLE").Select(r => r.GetProperty("detail").GetString()!).ToArray();
 
     [Fact]
     public async Task Ten_minute_files_read_the_window_file_from_its_start_and_stop_in_the_next()
@@ -125,7 +125,7 @@ public class RdsLogReaderTests
         var (rows, reader) = await ReadAsync(rds, At(6, 10), At(6, 20));
 
         Assert.Equal(11, Ddl(rows).Length);
-        Assert.Contains("statement: CREATE TABLE written_before_rotation (a int)", Ddl(rows));
+        Assert.Contains("CREATE TABLE written_before_rotation (a int)", Ddl(rows));
         Assert.Contains("download error/postgresql.log.2026-10-22-0610 0 3000", rds.Calls);
         Assert.Contains("download error/postgresql.log.2026-10-22-0620 0 3000", rds.Calls);
         Assert.Contains("download error/postgresql.log.2026-10-22-0600 tail 10000", rds.Calls);
@@ -154,8 +154,8 @@ public class RdsLogReaderTests
 
         var (rows, reader) = await ReadAsync(rds, At(6, 10), At(6, 20));
 
-        Assert.Contains("statement: CREATE TABLE stamped_at_the_start_1 (a int)", Ddl(rows));
-        Assert.Contains("statement: CREATE TABLE stamped_at_the_start_2 (a int)", Ddl(rows));
+        Assert.Contains("CREATE TABLE stamped_at_the_start_1 (a int)", Ddl(rows));
+        Assert.Contains("CREATE TABLE stamped_at_the_start_2 (a int)", Ddl(rows));
         Assert.Equal(12, Ddl(rows).Length);
         // Its end, in one call: not the whole file.
         Assert.Contains("download error/postgresql.log.2026-10-22-0609 tail 10000", rds.Calls);
@@ -264,7 +264,7 @@ public class RdsLogReaderTests
         var (rows, reader) = await ReadAsync(rds, At(6, 10), At(6, 20));
 
         Assert.Equal(1, reader.Stats.FilesGone);
-        Assert.Equal(new[] { "statement: CREATE TABLE late (a int)" }, Ddl(rows));
+        Assert.Equal(new[] { "CREATE TABLE late (a int)" }, Ddl(rows));
         var counts = JsonDocument.Parse(rows[^1].GetProperty("message").GetString()!).RootElement;
         Assert.Equal(1, counts.GetProperty("files_gone").GetInt32());
     }
@@ -312,7 +312,7 @@ public class RdsLogReaderTests
         var (rows, _) = await ReadAsync(rds, Day.AddDays(1), Day.AddDays(1).AddMinutes(10));
 
         Assert.Contains("list postgresql.log.2026-10-22", rds.Calls);
-        Assert.Contains("statement: CREATE TABLE at_midnight (a int)", Ddl(rows));
+        Assert.Contains("CREATE TABLE at_midnight (a int)", Ddl(rows));
     }
 
     [Fact]

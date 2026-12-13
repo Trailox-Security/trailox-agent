@@ -79,6 +79,12 @@ public sealed class PgAuditGroups
     /// <summary>Statements grouped without their shape, past <see cref="UserShapeCap"/>.</summary>
     public long ShapelessLines { get; private set; }
 
+    /// <summary>
+    /// Statements whose text is not one statement as PostgreSQL read it (<see cref="PgStatementShape.Read"/>): the line was
+    /// not read as the server wrote it. Counted, never grouped.
+    /// </summary>
+    public long UnreadStatements { get; private set; }
+
     /// <summary>Takes a READ or WRITE line; false for a line of any other class, which the caller counts.</summary>
     public bool Add(PgLogRecord r, PgAuditLine line)
     {
@@ -160,7 +166,12 @@ public sealed class PgAuditGroups
 
     private void Close(Open open)
     {
-        var full = PgStatementShape.Of(open.Statement);
+        // pgaudit logs a function's inner expressions with no word a statement starts with, so only the shape is read.
+        if (PgStatementShape.Read(open.Statement, open.Truncated) is not { } full)
+        {
+            UnreadStatements++;
+            return;
+        }
         var direction = PgCommand.Of(open.Statement) == "COPY" ? PgStatementShape.CopyDirection(open.Statement) : null;
         foreach (var (cls, part) in open.Parts)
         {

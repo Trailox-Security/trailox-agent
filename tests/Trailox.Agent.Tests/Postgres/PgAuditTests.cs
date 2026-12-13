@@ -27,10 +27,10 @@ public class PgAuditTests
         ApplicationName = format == PgLogFormat.Stderr ? null : app ?? "",
     };
 
-    private static List<JsonElement> Run(bool shipText, params PgLogRecord[] records)
+    private static List<JsonElement> Run(params PgLogRecord[] records)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", Start, End, shipText, new RowSink(buffer));
+        var reader = new PgWindowReader("db1", Start, End, new RowSink(buffer));
         foreach (var r in records)
         {
             reader.Add(r);
@@ -75,6 +75,50 @@ public class PgAuditTests
 
         Assert.True(line.Truncated);
         Assert.Equal("SELECT a, b FROM t WHERE c = 'x", line.Statement);
+    }
+
+    /// <summary>🔴 A quoted statement that no comma follows ends at its closing quote: the parameter field after it is never read.</summary>
+    [Fact]
+    public void A_quoted_statement_with_no_comma_after_it_ends_at_its_quote_and_never_holds_the_parameter()
+    {
+        var line = PgAuditLine.Parse("AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT a FROM t WHERE b = $1\"x,4111111111111111")!;
+
+        Assert.Equal("SELECT a FROM t WHERE b = $1", line.Statement);
+        Assert.True(line.Truncated);
+        Assert.DoesNotContain("4111", line.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>A line its reader cut (RDS's note) is read up to the note: the note and what follows it are no part of the statement.</summary>
+    [Fact]
+    public void A_line_the_reader_cut_is_read_up_to_its_note()
+    {
+        var rows = AuditRows(Run(A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,\"SELECT a FROM t WHERE b = 'typed-va"
+            + RdsLogReader.TruncatedNote + "lue-7'\",4111")));
+
+        var row = Assert.Single(rows);
+        Assert.Equal("SELECT a FROM t WHERE b = ?", row.GetProperty("message").GetString());
+        Assert.True(row.GetProperty("truncated").GetBoolean());
+        Assert.DoesNotContain("typed-va", row.GetRawText(), StringComparison.Ordinal);
+    }
+
+    /// <summary>pgaudit logs a function's inner expression with no word a statement starts with: it is still a row.</summary>
+    [Fact]
+    public void A_functions_inner_expression_is_a_row()
+    {
+        var rows = AuditRows(Run(A(Start, "SESSION,2,2,READ,SELECT,TABLE,public.t,n := (SELECT count(*) FROM t WHERE b = 'typed-value-7'),<not logged>")));
+
+        Assert.Equal("n := (SELECT count(*) FROM t WHERE b = ?)", Assert.Single(rows).GetProperty("message").GetString());
+    }
+
+    /// <summary>A statement PostgreSQL would not accept whole shows the line was not read as written: counted, no row.</summary>
+    [Fact]
+    public void A_statement_that_is_not_one_as_postgres_read_it_is_counted_and_not_sent()
+    {
+        var rows = Run(A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,\"SELECT a FROM t) WHERE b = 'typed-value-7'\",<not logged>"));
+
+        Assert.Empty(AuditRows(rows));
+        Assert.Equal(1, Counts(rows).GetProperty("counted").GetProperty("audit_unread").GetInt64());
+        Assert.DoesNotContain("typed-value-7", string.Concat(rows.Select(r => r.GetRawText())), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -139,7 +183,7 @@ public class PgAuditTests
     [Fact]
     public void Statements_of_one_shape_in_one_minute_are_one_row_with_their_count()
     {
-        var rows = Run(true,
+        var rows = Run(
             A(Start + 1_000_000, "SESSION,1,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 1,<not logged>", pid: 10, format: PgLogFormat.Csv, app: "billing"),
             A(Start + 2_000_000, "SESSION,1,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 2,<not logged>", pid: 11, format: PgLogFormat.Csv, app: "billing"),
             A(Start + 3_000_000, "SESSION,2,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 3,<not logged>", pid: 10, format: PgLogFormat.Csv, app: "billing"));
@@ -161,7 +205,7 @@ public class PgAuditTests
     [Fact]
     public void On_stderr_each_pid_is_its_own_row()
     {
-        var rows = Run(true,
+        var rows = Run(
             A(Start + 1_000_000, "SESSION,1,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 1,<not logged>", pid: 10),
             A(Start + 2_000_000, "SESSION,1,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 2,<not logged>", pid: 11),
             A(Start + 3_000_000, "SESSION,2,1,READ,SELECT,TABLE,public.orders,SELECT * FROM orders WHERE id = 3,<not logged>", pid: 10));
@@ -177,7 +221,7 @@ public class PgAuditTests
     public void A_statements_lines_are_one_statement_naming_each_relation_once()
     {
         const string join = "SELECT * FROM a JOIN b USING (id) JOIN c USING (id)";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"SESSION,5,1,READ,SELECT,TABLE,public.a,{join},<not logged>"),
             A(Start, $"OBJECT,5,1,READ,SELECT,TABLE,public.a,{join},<not logged>"),
             A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.other,SELECT 1 FROM other,<not logged>", pid: 99),
@@ -194,7 +238,7 @@ public class PgAuditTests
     [Fact]
     public void Each_minute_is_its_own_row()
     {
-        var rows = Run(true,
+        var rows = Run(
             A(Start + 1_000_000, "SESSION,1,1,WRITE,UPDATE,TABLE,public.t,UPDATE t SET a = 1,<not logged>", format: PgLogFormat.Json),
             A(Start + 61_000_000, "SESSION,2,1,WRITE,UPDATE,TABLE,public.t,UPDATE t SET a = 2,<not logged>", format: PgLogFormat.Json));
 
@@ -206,7 +250,7 @@ public class PgAuditTests
     [Fact]
     public void Lines_of_other_classes_and_unreadable_lines_are_only_counted()
     {
-        var rows = Run(true,
+        var rows = Run(
             A(Start, "SESSION,1,1,DDL,CREATE TABLE,,,CREATE TABLE t (a int),<not logged>"),
             A(Start, "SESSION,2,1,ROLE,GRANT,,,GRANT SELECT ON t TO bi,<not logged>"),
             A(Start, "SESSION,x,1,READ,SELECT,,,SELECT 1,<none>"));
@@ -220,7 +264,7 @@ public class PgAuditTests
     [Fact]
     public void No_value_and_no_parameter_ever_ships()
     {
-        var rows = Run(true,
+        var rows = Run(
             A(Start, "SESSION,1,1,WRITE,INSERT,TABLE,public.users,\"INSERT INTO users (email, pw) VALUES ('a@example.com', 'Hunter2!')\",\"'a@example.com', 'S3cret'\""),
             A(Start, "SESSION,2,1,READ,SELECT,TABLE,public.cards,SELECT * FROM cards WHERE number = 4111111111111111,<not logged>"));
 
@@ -231,13 +275,11 @@ public class PgAuditTests
         }
     }
 
-    /// <summary>The shape masks every value, so a group ships it with or without the statement text.</summary>
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void A_group_ships_its_shape_with_or_without_the_text(bool shipText)
+    /// <summary>A group ships its shape, never its text.</summary>
+    [Fact]
+    public void A_group_ships_its_shape()
     {
-        var rows = Run(shipText, A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,SELECT * FROM t WHERE id = 4111,<not logged>"));
+        var rows = Run(A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,SELECT * FROM t WHERE id = 4111,<not logged>"));
 
         var audit = Assert.Single(AuditRows(rows));
         Assert.Equal("SELECT * FROM t WHERE id = ?", audit.GetProperty("message").GetString());
@@ -248,7 +290,7 @@ public class PgAuditTests
     [Fact]
     public void Every_row_carries_the_audit_columns()
     {
-        var rows = Run(true,
+        var rows = Run(
             new PgLogRecord { TsMicros = Start, Level = "LOG", Message = "connection received: host=192.0.2.10 port=54170" });
 
         Assert.All(rows, r =>
@@ -264,7 +306,7 @@ public class PgAuditTests
     public void A_statement_that_reads_and_writes_is_a_row_per_class()
     {
         const string sql = "INSERT INTO t SELECT * FROM s";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"SESSION,4,1,WRITE,INSERT,TABLE,public.t,{sql},<not logged>"),
             A(Start, $"SESSION,4,1,READ,SELECT,TABLE,public.s,{sql},<not logged>"));
 
@@ -281,7 +323,7 @@ public class PgAuditTests
     [InlineData("READ,SELECT,TABLE,public.t,SELECT * FROM t", "SELECT")]
     public void A_copy_is_named_by_its_direction(string fields, string command)
     {
-        var rows = Run(true, A(Start, $"SESSION,1,1,{fields},<not logged>"));
+        var rows = Run(A(Start, $"SESSION,1,1,{fields},<not logged>"));
 
         Assert.Equal(command, Assert.Single(AuditRows(rows)).GetProperty("command").GetString());
     }
@@ -294,7 +336,7 @@ public class PgAuditTests
     public void A_copy_of_a_query_is_one_export_naming_its_tables()
     {
         const string sql = "COPY (SELECT * FROM cards) TO STDOUT";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"OBJECT,1,1,READ,SELECT,TABLE,public.cards,{sql},<not logged>"),
             A(Start, $"SESSION,1,1,READ,SELECT,TABLE,public.cards,{sql},<not logged>"),
             A(Start, $"SESSION,1,2,READ,COPY,,,{sql},<not logged>"));
@@ -311,7 +353,7 @@ public class PgAuditTests
     public void A_statement_run_inside_a_copy_of_a_query_stays_its_own_row()
     {
         const string sql = "COPY (SELECT export_cards()) TO STDOUT";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"SESSION,1,1,READ,SELECT,TABLE,public.cards,{sql},<not logged>"),
             A(Start, "SESSION,1,2,READ,SELECT,TABLE,public.accounts,SELECT * FROM accounts,<not logged>"));
 
@@ -325,7 +367,7 @@ public class PgAuditTests
     public void A_copy_line_after_another_statement_is_its_own_row()
     {
         const string sql = "SELECT export_cards()";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"SESSION,1,1,READ,SELECT,,,{sql},<not logged>"),
             A(Start, $"SESSION,1,2,READ,COPY,,,{sql},<not logged>"));
 
@@ -345,7 +387,7 @@ public class PgAuditTests
     public void Only_the_copys_own_line_joins_it(string second)
     {
         const string sql = "COPY (SELECT * FROM cards) TO STDOUT";
-        var rows = Run(true,
+        var rows = Run(
             A(Start, $"SESSION,1,1,READ,SELECT,TABLE,public.cards,{sql},<not logged>"),
             A(Start, string.Format(CultureInfo.InvariantCulture, second, sql) + ",<not logged>"));
 
@@ -368,7 +410,7 @@ public class PgAuditTests
         var forged = A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,SELECT 1,<not logged>");
         forged.HasContext = true;
 
-        var rows = Run(true, forged);
+        var rows = Run(forged);
 
         Assert.Empty(AuditRows(rows));
         Assert.Equal(1, Counts(rows).GetProperty("counted").GetProperty("audit_context").GetInt64());
@@ -383,7 +425,7 @@ public class PgAuditTests
         flood.Add(A(Start + 2_000_000, "SESSION,1,1,READ,SELECT,TABLE,public.cards,SELECT * FROM cards,<not logged>", pid: 60, format: PgLogFormat.Csv, app: "x"));
         flood[^1].User = "bob";
 
-        var rows = Run(true, flood.ToArray());
+        var rows = Run(flood.ToArray());
 
         var audit = AuditRows(rows);
         var many = Assert.Single(audit, r => r.GetProperty("message").GetString() == PgAuditGroups.ManyShapes);
@@ -404,18 +446,18 @@ public class PgAuditTests
             return r;
         }).ToArray();
 
-        var rows = Run(true, lines);
+        var rows = Run(lines);
 
         var other = Assert.Single(rows, r => r.GetProperty("audit_class").GetString() == MinuteAggregator.Other);
         Assert.Equal((3L, false, ""), (other.GetProperty("event_count").GetInt64(), other.GetProperty("truncated").GetBoolean(),
             other.GetProperty("user").GetString()));
     }
 
-    /// <summary>Two groups that differ in their shape alone stay two rows with two hashes and two shapes, with or without the text.</summary>
+    /// <summary>Two groups that differ in their shape alone stay two rows with two hashes and two shapes.</summary>
     [Fact]
-    public void The_shape_hash_ships_with_or_without_the_text()
+    public void The_shape_hash_ships_with_the_shape()
     {
-        var rows = Run(false,
+        var rows = Run(
             A(Start, "SESSION,1,1,READ,SELECT,TABLE,public.t,SELECT a FROM t,<not logged>"),
             A(Start, "SESSION,2,1,READ,SELECT,TABLE,public.t,SELECT b FROM t,<not logged>"));
 
@@ -433,7 +475,7 @@ public class PgAuditTests
             A(Start + i * 2_000_000L, $"SESSION,{i + 1},1,{(i % 3 == 0 ? "WRITE,UPDATE" : "READ,SELECT")},TABLE,public.t{i % 7},SELECT * FROM t{i % 7} WHERE id = {i},<not logged>",
                 pid: 10 + i % 4)).ToArray();
 
-        Assert.Equal(Run(true, Lines()).Select(r => r.GetRawText()), Run(true, Lines()).Select(r => r.GetRawText()));
+        Assert.Equal(Run(Lines()).Select(r => r.GetRawText()), Run(Lines()).Select(r => r.GetRawText()));
     }
 
     /// <summary>Steady traffic over minutes: every statement counted once, in its own minute.</summary>
@@ -444,7 +486,7 @@ public class PgAuditTests
             A(Start + i * 10_000_000L, $"SESSION,{i + 1},1,READ,SELECT,TABLE,public.t,SELECT * FROM t WHERE id = {i},<not logged>",
                 format: PgLogFormat.Csv, app: "api")).ToArray();
 
-        var audit = AuditRows(Run(true, lines));
+        var audit = AuditRows(Run(lines));
 
         Assert.Equal(new long[] { 6, 6, 6, 6, 6 }, audit.Select(r => r.GetProperty("event_count").GetInt64()));
     }

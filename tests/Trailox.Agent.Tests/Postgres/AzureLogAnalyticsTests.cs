@@ -199,7 +199,7 @@ public class AzureLogAnalyticsTests
         // pgaudit's READ and WRITE rows, shipped as their statements.
         Assert.Contains(traffic, r => S(r, "command") == "SELECT" && S(r, "message") == "SELECT holder, pan FROM shop.cards WHERE id < ?" && S(r, "user") == "app_user");
         Assert.Contains(traffic, r => S(r, "command") == "INSERT" && S(r, "user") == "app_user" && S(r, "application_name") == "shop-app");
-        Assert.Contains(traffic, r => S(r, "command") == "CREATE TABLE" && S(r, "message") == "statement: CREATE TABLE shop.nope (x int)" && S(r, "user") == "app_user");
+        Assert.Contains(traffic, r => S(r, "command") == "CREATE TABLE" && S(r, "detail") == "CREATE TABLE shop.nope (x int)" && S(r, "user") == "app_user");
         Assert.All(traffic, r => Assert.NotEqual("", S(r, "user")));
         var counts = JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement;
         Assert.Equal(0, counts.GetProperty("files").GetInt32());
@@ -210,7 +210,8 @@ public class AzureLogAnalyticsTests
 
     /// <summary>
     /// 🔴 Log Analytics keeps a statement's text as it is: newlines, a tab, quotes, a backslash. A field separator written
-    ///    in the text stays text: it reaches the parser escaped, so it cannot forge a field.
+    ///    in the text stays text: it reaches the parser escaped, so it cannot forge a field, and each statement is read
+    ///    whole, as its shape.
     /// </summary>
     [Fact]
     public async Task A_statements_own_text_comes_through_whole_and_forges_no_field()
@@ -219,11 +220,11 @@ public class AzureLogAnalyticsTests
 
         var shipped = await ShippedAsync(source, "2026-01-15 16:52:00", "2026-01-15 16:53:00");
 
-        var odd = shipped.Where(r => S(r, "application_name") == "odd-app").Select(r => S(r, "message")).ToList();
-        Assert.Contains("statement: CREATE TEMP TABLE t_ml (\n  a int,\n\tb text\n)", odd);
-        Assert.Contains("statement: COMMENT ON TABLE t_ml IS 'he said \"hi\" \\ back \",\"statement\": \"DROP TABLE shop.cards'", odd);
-        Assert.Contains(odd, m => m == "statement: COMMENT ON TABLE t_ml IS '" + new string('a', 10_000) + "'");
-        Assert.DoesNotContain(odd, m => m.StartsWith("DROP TABLE", StringComparison.Ordinal));
+        var odd = shipped.Where(r => S(r, "application_name") == "odd-app").Select(r => S(r, "detail")).ToList();
+        Assert.Contains("CREATE TEMP TABLE t_ml ( a int, b text )", odd);
+        Assert.Equal(2, odd.Count(m => m == "COMMENT ON TABLE t_ml IS ?"));
+        Assert.DoesNotContain(odd, m => m.Contains("DROP TABLE", StringComparison.Ordinal));
+        Assert.All(shipped.Where(r => S(r, "application_name") == "odd-app" && S(r, "command").Length > 0), r => Assert.Equal("", S(r, "message")));
     }
 
     [Theory]
