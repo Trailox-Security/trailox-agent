@@ -1,0 +1,278 @@
+[
+  {
+    "text": "COPY (SELECT id FROM customers WHERE last_name = 'val-1') TO STDOUT",
+    "shape": "COPY (SELECT id FROM customers WHERE last_name = ?) TO STDOUT"
+  },
+  {
+    "text": "DO $$ BEGIN PERFORM 1 FROM customers WHERE last_name = 'val-2'; END $$",
+    "shape": "DO ?"
+  },
+  {
+    "text": "CREATE VIEW v AS SELECT id FROM customers WHERE last_name = 'val-3'",
+    "shape": "CREATE VIEW v AS SELECT id FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "COMMENT ON TABLE customers IS 'val-4'",
+    "shape": "COMMENT ON TABLE customers IS ?"
+  },
+  {
+    "text": "ALTER TABLE customers ALTER COLUMN last_name SET DEFAULT 'val-5'",
+    "shape": "ALTER TABLE customers ALTER COLUMN last_name SET DEFAULT ?"
+  },
+  {
+    "text": "CREATE FUNCTION f() RETURNS text AS $f$ SELECT 'val-6' $f$ LANGUAGE sql",
+    "shape": "CREATE FUNCTION f() RETURNS text AS ? LANGUAGE sql"
+  },
+  {
+    "text": "NOTIFY ch, 'val-7'",
+    "shape": "NOTIFY ch, ?"
+  },
+  {
+    "text": "ALTER ROLE clerk PASSWORD 'val-8'",
+    "shape": "ALTER ROLE clerk PASSWORD ?"
+  },
+  {
+    "text": "DECLARE cur1 CURSOR FOR SELECT id, last_name FROM customers WHERE last_name = 'val-9'",
+    "shape": "DECLARE cur1 CURSOR FOR SELECT id, last_name FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "CREATE TABLE t2 AS SELECT id FROM customers WHERE last_name = 'val-10'",
+    "shape": "CREATE TABLE t2 AS SELECT id FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "SELECT id INTO t3 FROM customers WHERE last_name = 'val-11'",
+    "shape": "SELECT id INTO t3 FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "CREATE MATERIALIZED VIEW mv AS SELECT id FROM customers WHERE last_name = 'val-12'",
+    "shape": "CREATE MATERIALIZED VIEW mv AS SELECT id FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "EXPLAIN ANALYZE SELECT id FROM customers WHERE last_name = 'val-13'",
+    "shape": "EXPLAIN ANALYZE SELECT id FROM customers WHERE last_name = ?"
+  },
+  {
+    "text": "CALL proc('val-14', 42)",
+    "shape": "CALL proc(?)"
+  },
+  {
+    "text": "SET application_name = 'val-15'",
+    "shape": "SET application_name = ?"
+  },
+  {
+    "text": "SET app.tenant = valword",
+    "shape": "SET app.tenant = ?"
+  },
+  {
+    "text": "SET app.tenant TO w1, w2",
+    "shape": "SET app.tenant TO ?"
+  },
+  {
+    "text": "SELECT id FROM customers WHERE last_name = $1 AND ssn = '123-45-6789' AND id IN ($2, $3)",
+    "shape": "SELECT id FROM customers WHERE last_name = $1 AND ssn = ? AND id IN ($2, $3)"
+  },
+  {
+    "text": "GRANT SELECT ON customers TO clerk_role",
+    "shape": "GRANT SELECT ON customers TO clerk_role"
+  },
+  {
+    "text": "GRANT admin TO bob WITH ADMIN OPTION",
+    "shape": "GRANT admin TO bob WITH ADMIN OPTION"
+  },
+  {
+    "text": "REVOKE ALL ON customers FROM clerk_role",
+    "shape": "REVOKE ALL ON customers FROM clerk_role"
+  },
+  {
+    "text": "ALTER TABLE customers OWNER TO bob",
+    "shape": "ALTER TABLE customers OWNER TO bob"
+  },
+  {
+    "text": "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO bob",
+    "shape": "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO bob"
+  },
+  {
+    "text": "CREATE ROLE bob LOGIN IN ROLE admin",
+    "shape": "CREATE ROLE bob LOGIN IN ROLE admin"
+  },
+  {
+    "text": "ALTER ROLE bob SET search_path TO s1, s2",
+    "shape": "ALTER ROLE bob SET search_path TO ?"
+  },
+  {
+    "text": "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+    "shape": "INSERT INTO t (a, b) VALUES (?)"
+  },
+  {
+    "text": "SELECT * FROM \"My Table\" WHERE a IN (1, 2, 3) -- note\n AND b = 2.5e10",
+    "shape": "SELECT * FROM \"My Table\" WHERE a IN (?) AND b = ?"
+  },
+  {
+    "text": "UPDATE t SET a = 1, b = 'x' WHERE c = $1; DELETE FROM t WHERE a = 2",
+    "shape": "UPDATE t SET a = ?, b = ? WHERE c = $1; DELETE FROM t WHERE a = ?"
+  },
+  {
+    "text": "SELECT /* c /* nested */ c */ a FROM t WHERE b = E'x\\'y'",
+    "shape": "SELECT a FROM t WHERE b = ?"
+  },
+  {
+    "text": "PREPARE p (int) AS SELECT * FROM t WHERE a = $1; EXECUTE p(42)",
+    "shape": "PREPARE p (int) AS SELECT * FROM t WHERE a = $1; EXECUTE p(?)"
+  },
+  {
+    "text": "SET ROLE clerk_role",
+    "shape": "SET ROLE clerk_role"
+  },
+  {
+    "text": "SET SESSION AUTHORIZATION bob",
+    "shape": "SET SESSION AUTHORIZATION bob"
+  },
+  {
+    "text": "ALTER TABLE t ALTER COLUMN c SET DATA TYPE timestamp with time zone USING c AT TIME ZONE 'UTC'",
+    "shape": "ALTER TABLE t ALTER COLUMN c SET DATA TYPE timestamp with time zone USING c AT TIME ZONE ?"
+  },
+  {
+    "text": "SELECT a FROM t WHERE a=1AND b=2",
+    "shape": "SELECT a FROM t WHERE a=?AND b=?"
+  },
+  {
+    "text": "SELECT 1_000, 0x1F, 1e5, 1.5e-3, .5 FROM t",
+    "shape": "SELECT ? FROM t"
+  },
+  {
+    "text": "CREATE TABLE t (c timestamp with time zone DEFAULT now(), d int DEFAULT 0)",
+    "shape": "CREATE TABLE t (c timestamp with time zone DEFAULT now(), d int DEFAULT ?)"
+  },
+  {
+    "text": "SET LOCAL statement_timeout = 5000; SELECT now() AT TIME ZONE 'UTC'",
+    "shape": "SET LOCAL statement_timeout = ?; SELECT now() AT TIME ZONE ?"
+  },
+  {
+    "text": "ALTER SYSTEM SET work_mem = '64MB'",
+    "shape": "ALTER SYSTEM SET work_mem = ?"
+  },
+  {
+    "text": "SELECT a::text, b[1], c->>'k', d ? 'x' FROM t WHERE e ~ '^a' ORDER BY 1 LIMIT 10 OFFSET 20",
+    "shape": "SELECT a::text, b[?], c->>?, d ? ? FROM t WHERE e ~ ? ORDER BY ? LIMIT ? OFFSET ?"
+  },
+  {
+    "text": "SELECT 0xDEADBEEF, 0b1010, 0o17, 1_000.5 FROM t",
+    "shape": "SELECT ? FROM t"
+  },
+  {
+    "text": "SELECT a FROM t WHERE a=0OR b=1e5AND c=1.5ORDER BY 1",
+    "shape": "SELECT a FROM t WHERE a=?OR b=?AND c=?ORDER BY ?"
+  },
+  {
+    "text": "SELECT * FROM t WHERE id = 42 AND name = 'val'",
+    "shape": "SELECT * FROM t WHERE id = ? AND name = ?"
+  },
+  {
+    "text": "UPDATE t SET a = $1, b = $2 WHERE id = $3",
+    "shape": "UPDATE t SET a = $1, b = $2 WHERE id = $3"
+  },
+  {
+    "text": "SELECT 1.5e10, .5, -7",
+    "shape": "SELECT ?, -?"
+  },
+  {
+    "text": "SELECT E'it\\'s', $$x$$, $tag$y$tag$, U&'d\\0061t'",
+    "shape": "SELECT ?"
+  },
+  {
+    "text": "SELECT a  -- note 'x'\n  FROM /* c */ t1",
+    "shape": "SELECT a FROM t1"
+  },
+  {
+    "text": "UPDATE t SET a = b, c = d WHERE id = 1",
+    "shape": "UPDATE t SET a = b, c = d WHERE id = ?"
+  },
+  {
+    "text": "WITH u AS (UPDATE t SET a = b RETURNING a) SELECT a FROM u",
+    "shape": "WITH u AS (UPDATE t SET a = b RETURNING a) SELECT a FROM u"
+  },
+  {
+    "text": "SET TIME ZONE 'UTC'",
+    "shape": "SET TIME ZONE ?"
+  },
+  {
+    "text": "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    "shape": "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+  },
+  {
+    "text": "ALTER TABLE t SET SCHEMA archive",
+    "shape": "ALTER TABLE t SET SCHEMA archive"
+  },
+  {
+    "text": "ALTER TABLE t SET (fillfactor = 70, autovacuum_enabled = false)",
+    "shape": "ALTER TABLE t SET (fillfactor = ?, autovacuum_enabled = false)"
+  },
+  {
+    "text": "ALTER TABLE \"set\" RENAME TO t2",
+    "shape": "ALTER TABLE \"set\" RENAME TO t2"
+  },
+  {
+    "text": "SELECT 1; UPDATE t SET a = b",
+    "shape": "SELECT ?; UPDATE t SET a = b"
+  },
+  {
+    "text": "INSERT INTO customers (name, note) VALUES ($1, 'val')",
+    "shape": "INSERT INTO customers (name, note) VALUES ($1, ?)"
+  },
+  {
+    "text": "MERGE INTO customers c USING incoming i ON c.id = i.id WHEN MATCHED THEN UPDATE SET name = 'val'",
+    "shape": "MERGE INTO customers c USING incoming i ON c.id = i.id WHEN MATCHED THEN UPDATE SET name = ?"
+  },
+  {
+    "text": "CREATE INDEX CONCURRENTLY i ON t (lower(name)) WHERE active = true",
+    "shape": "CREATE INDEX CONCURRENTLY i ON t (lower(name)) WHERE active = true"
+  },
+  {
+    "text": "SELECT count(*) FILTER (WHERE x > 10) FROM t GROUP BY 1 HAVING count(*) > 5",
+    "shape": "SELECT count(*) FILTER (WHERE x > ?) FROM t GROUP BY ? HAVING count(*) > ?"
+  },
+  {
+    "text": "SELECT 'a' || 'b', B'101', X'1F', N'val' FROM t",
+    "shape": "SELECT ? || ?, B?, X?, N? FROM t"
+  },
+  {
+    "text": "SELECT a FROM t WHERE a LIKE 'x\\_%' ESCAPE '\\' AND b = 'val'",
+    "shape": "SELECT a FROM t WHERE a LIKE ? ESCAPE ?"
+  },
+  {
+    "text": "SELECT a,\n\tb\r\nFROM t\n\tWHERE c = 'val'",
+    "shape": "SELECT a, b FROM t WHERE c = ?"
+  },
+  {
+    "text": "CREATE TABLE t (id int PRIMARY KEY, holder text DEFAULT 'none', limit_eur numeric(10, 2) CHECK (limit_eur > 0))",
+    "shape": "CREATE TABLE t (id int PRIMARY KEY, holder text DEFAULT ?, limit_eur numeric(?) CHECK (limit_eur > ?))"
+  },
+  {
+    "text": "VACUUM (VERBOSE, ANALYZE) customers",
+    "shape": "VACUUM (VERBOSE, ANALYZE) customers"
+  },
+  {
+    "text": "TRUNCATE customers RESTART IDENTITY",
+    "shape": "TRUNCATE customers RESTART IDENTITY"
+  },
+  {
+    "text": "LOCK TABLE customers IN ACCESS EXCLUSIVE MODE",
+    "shape": "LOCK TABLE customers IN ACCESS EXCLUSIVE MODE"
+  },
+  {
+    "text": "CREATE USER MAPPING FOR app SERVER s OPTIONS (user 'u', password 'val')",
+    "shape": "CREATE USER MAPPING FOR app SERVER s OPTIONS (user ?, password ?)"
+  },
+  {
+    "text": "SELECT * FROM t1 JOIN t2 USING (id) WHERE t1.a BETWEEN 1 AND 10 OR t2.b IS NULL",
+    "shape": "SELECT * FROM t1 JOIN t2 USING (id) WHERE t1.a BETWEEN ? AND ? OR t2.b IS NULL"
+  },
+  {
+    "text": "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f('val')",
+    "shape": "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f(?)"
+  },
+  {
+    "text": "SELECT $1::int + 2, ARRAY[1, 2, 3], '{1,2}'::int[] FROM t",
+    "shape": "SELECT $1::int + ?, ARRAY[?], ?::int[] FROM t"
+  }
+]
