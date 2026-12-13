@@ -1,0 +1,39 @@
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[525]:ERROR:  permission denied for table cards
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[525]:STATEMENT:  SELECT pan FROM shop.cards WHERE pan = 'TV01'
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[527]:ERROR:  permission denied for table cards
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[527]:STATEMENT:  SELECT 1; SELECT pan FROM shop.cards WHERE pan = 'TV02'
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[529]:ERROR:  permission denied for table cards
+2026-01-20 10:15:21 UTC:[local]:app@postgres:[529]:STATEMENT:  SELECT pan FROM shop.cards WHERE pan = $1
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[531]:ERROR:  invalid input syntax for type integer: "TV04"
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[531]:CONTEXT:  unnamed portal parameter $1 = '...'
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[531]:STATEMENT:  SELECT pan FROM shop.cards WHERE id = $1::int
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[533]:ERROR:  invalid input syntax for type integer: "TV05" at character 39
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[533]:STATEMENT:  SELECT pan FROM shop.cards WHERE id = 'TV05'
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[535]:ERROR:  duplicate key value violates unique constraint "cards_pkey"
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[535]:DETAIL:  Key (id)=(1) already exists.
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[535]:STATEMENT:  INSERT INTO shop.cards VALUES (1, 'TV06')
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[537]:ERROR:  duplicate key value violates unique constraint "cards_pan_key"
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[537]:DETAIL:  Key (pan)=(seed-a) already exists.
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[537]:STATEMENT:  INSERT INTO shop.cards VALUES (2, 'seed-a')
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[539]:ERROR:  relation "shop.tv07_nosuch" does not exist at character 15
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[539]:STATEMENT:  SELECT * FROM shop.tv07_nosuch
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[541]:ERROR:  syntax error at or near "SELEC" at character 1
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[541]:STATEMENT:  SELEC 'TV08' FROM shop.cards
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[543]:ERROR:  permission denied for table cards
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[543]:CONTEXT:  SQL statement "SELECT pan FROM shop.cards WHERE pan = 'TV09'"
+	PL/pgSQL function inline_code_block line 1 at PERFORM
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[543]:STATEMENT:  DO $$ BEGIN PERFORM pan FROM shop.cards WHERE pan = 'TV09'; END $$
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[545]:ERROR:  canceling statement due to statement timeout
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[545]:STATEMENT:  SET statement_timeout = 50; SELECT pg_sleep(1), 'TV10'
+2026-01-20 10:15:22 UTC:[local]:app2@postgres:[547]:ERROR:  permission denied for table cards
+2026-01-20 10:15:22 UTC:[local]:app2@postgres:[547]:STATEMENT:  SELECT pan FROM shop.cards WHERE id = 11
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[549]:ERROR:  permission denied for table cards
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[549]:STATEMENT:  INSERT INTO shop.cards VALUES (12, 'TV12')
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[551]:ERROR:  42P01: relation "shop.tv13_nosuch" does not exist at character 50
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[551]:LOCATION:  parserOpenTable, parse_relation.c:1428
+2026-01-20 10:15:22 UTC:[local]:admin@postgres:[551]:STATEMENT:  SET log_error_verbosity = verbose; SELECT * FROM shop.tv13_nosuch
+2026-01-20 10:15:22 UTC:[local]:app3@postgres:[553]:ERROR:  permission denied for table cards
+2026-01-20 10:15:22 UTC:[local]:app3@postgres:[553]:CONTEXT:  unnamed portal with parameters: $1 = 'TV14'
+2026-01-20 10:15:22 UTC:[local]:app3@postgres:[553]:STATEMENT:  SELECT pan FROM shop.cards WHERE pan = $1
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[555]:ERROR:  permission denied for table cards
+2026-01-20 10:15:22 UTC:[local]:app@postgres:[555]:STATEMENT:  SELECT * FROM shop.cards

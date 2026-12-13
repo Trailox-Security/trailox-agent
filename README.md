@@ -30,7 +30,9 @@ self-managed), and from 1.16.0
   through the RDS API on Amazon RDS and Aurora or from the log directory on a self-managed server. It ships
   only the connection lines, failed sign-ins and DDL statements, with passwords replaced by `<redacted>`,
   and counts the other lines. From 1.29.0 every statement, in the log or in `pg_stat_statements`, ships as its
-  shape only, with every value replaced by `?`, whatever `storeRawQueryText` says. See [PostgreSQL](#postgresql).
+  shape only, with every value replaced by `?`, whatever `storeRawQueryText` says. From 1.30.0 a statement the server
+  refused for want of a privilege (SQLSTATE `42501`) ships too, as its shape and code only, never the error's message
+  or context. See [PostgreSQL](#postgresql).
 - **Oracle** text is changed before it ships too: every statement ships as its shape, with every string and number
   replaced by `?`, comments removed and passwords replaced by `<redacted>`, and reads, writes and procedure calls are
   counted per minute and group. Beside its `SELECT`s the agent runs `ALTER SESSION`, on its own session only. See

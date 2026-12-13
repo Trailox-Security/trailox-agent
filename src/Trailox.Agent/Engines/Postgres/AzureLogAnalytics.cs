@@ -240,8 +240,9 @@ public sealed class ArmLogAnalyticsQuery : IAzureLogQuery
         q.Append(target.Table == AzureLogTables.AzureDiagnostics
             ? "\n| project TimeGenerated, _ItemId, Message, Statement = tostring(column_ifexists('statement_s', '')), "
                 + "DetailLog = tostring(column_ifexists('detail_log_s', '')), Detail = tostring(column_ifexists('Detail', '')), "
-                + "Context = tostring(column_ifexists('context_s', ''))"
-            : "\n| project TimeGenerated, _ItemId, Message, Statement, DetailLog, Detail, Context");
+                + "Context = tostring(column_ifexists('context_s', '')), SqlErrorCode = tostring(column_ifexists('sqlerrcode_s', ''))"
+            : "\n| project TimeGenerated, _ItemId, Message, Statement, DetailLog, Detail, Context, "
+                + "SqlErrorCode = tostring(column_ifexists('SqlErrorCode', ''))");
         // top takes one key only (SYN0002 at the second, measured): sort, then take, which keeps the order.
         q.Append($"\n| sort by TimeGenerated asc, _ItemId asc\n| take {max}");
         return q.ToString();
@@ -267,6 +268,7 @@ public sealed class ArmLogAnalyticsQuery : IAzureLogQuery
                 new PgAzureLine.Field("detail_log", Str(row, "DetailLog") ?? ""),
                 new PgAzureLine.Field("context", Str(row, "Context") ?? ""),
                 new PgAzureLine.Field("statement", Str(row, "Statement") ?? ""),
+                new PgAzureLine.Field(PgAzureLine.SqlState, Str(row, "SqlErrorCode") ?? ""),
             }));
         }
         return new AzureLogPage(rows, bytes, Partial: false);
