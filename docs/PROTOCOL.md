@@ -1132,8 +1132,9 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   listed among the agent's errors.
 - `pg_table_stats` (from 1.29.0): the server's statistics of each table, never a row of it. `pg_stat_user_tables`,
   with `idx_tup_read` summed over the table's indexes (`pg_stat_user_indexes`): an index-only read counts there only.
-  `row_estimate` is PostgreSQL's row estimate of the table (`reltuples`). Read in every database the role may connect to, at most 500 per server,
-  one connection at a time, and at most 20,000 tables per database, by oid. A partition's `root_schema` and
+  `row_estimate` is PostgreSQL's row estimate of the table (`reltuples`). Read in every database the role may
+  connect to, at most 500 per server, one connection at a time, and at most 20,000 tables per database, by oid. A
+  partition's `root_schema` and
   `root_table` name the root of its partition tree; from PostgreSQL 14 the partitioned table is a row of its own,
   with counters of 0, that names itself; a table in no partition tree names `''`. `stats_reset` is the database's
   (`pg_stat_database`): PostgreSQL keeps no reset time per table, and resetting one table's counters moves the
@@ -1141,9 +1142,9 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   `truncated`, every other column empty or 0 but `database`, `instance` and `taken_at`; a server with more than 500
   databases, with one such row whose `database` is `''`. A database that refuses the connection is skipped; a server
   none of whose databases could be read counts as one that cannot be signed in to (below).
-- Servers: `pg_stat_snapshot`, `pg_table_stats`, `catalog_settings` and `catalog_statement_text` read every server listed. A server
-  the agent cannot sign in to (deleted, unreachable) is skipped and the others are read; the task fails only when
-  no server could be read. The probe's `instances` check names such a server.
+- Servers: `pg_stat_snapshot`, `pg_table_stats`, `catalog_settings` and `catalog_statement_text` read every server
+  listed. A server the agent cannot sign in to (deleted, unreachable) is skipped and the others are read; the task
+  fails only when no server could be read. The probe's `instances` check names such a server.
 - The catalog: `catalog_tables`, `catalog_columns`, `catalog_users` and `catalog_grants` are read on the first
   replica listed, on the primary while that replica cannot be reached, else on the primary; `catalog_settings`
   and `catalog_statement_text` on every server. `snapshot_date` is the task's start (UTC), one date for the whole
@@ -1153,8 +1154,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   reads `truncated`. Columns are read 1,000 tables per statement.
 - The platform's own (from 1.21.0): on Azure Database for PostgreSQL (`platform` `azure`), the role `azuresu` and the
   databases `azure_sys` and `azure_maintenance` run the service. `pg_stat_snapshot` and `catalog_statement_text` leave
-  out their entries, `catalog_users` the role, and the per-database streams and `pg_table_stats` the databases. `rdsadmin` is never
-  visited, on any platform.
+  out their entries, `catalog_users` the role, and the per-database streams and `pg_table_stats` the databases.
+  `rdsadmin` is never visited, on any platform.
 - Microsoft Entra roles (from 1.24.0): `catalog_users` reads the label Azure keeps on each Microsoft Entra role
   (`pg_catalog.pg_shseclabel`, readable by every role), matched on the role's oid and the class `pg_authid`, never on
   its name: provider `pgaadauth-int`, else `pgaadauth` for a role the first does not label. `entra_type` is `user`,
