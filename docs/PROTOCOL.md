@@ -975,8 +975,15 @@ level marker (`LOG:  `, `ERROR:  `...) there. With `%u` or `%d` only, which only
 connection line with a level marker there, and any record with the rest of the prefix and `FATAL:  ` there, as every
 refused client's line ends. RDS's two prefixes keep their own reader;
 csvlog (24 columns on 13, 26 on 14-18); jsonlog. In stderr a message's `DETAIL`, `HINT` and `STATEMENT` are lines of
-their own with the same pid, and a line without the prefix continues the one before. A record is shipped when it is
-one of these, by its level and the start of its message (English messages only):
+their own with the same pid, and a line that starts with a TAB continues the one before: PostgreSQL starts each further
+line of a record with one, and writes no empty line inside a record. From 1.29.0 a line that starts with neither the
+prefix nor a TAB (another program's output, a line of a prefix the server no longer writes), or is empty, ends the
+record before it: it and every line after it up to the next record, with a TAB or without, join no record and count as
+`unreadable` (an empty line does not count), in the window of the record before it. A line that starts with a TAB
+starts no record. Under a prefix that starts with a name (`%u`, `%d`, `%a`), a line that starts with a TAB and reads
+as a record of a name that starts with one may be either: it too ends the record before it and counts. Azure's
+download writes each record on one line, so there no line continues one. A record is shipped when it is one of
+these, by its level and the start of its message (English messages only):
 
 | kind | record |
 |---|---|
@@ -988,42 +995,49 @@ one of these, by its level and the start of its message (English messages only):
 Every other record is counted, not shipped. A record's `STATEMENT` is never shipped, nor the `DETAIL` of a DDL
 record (its parameters).
 
-**Statement text (from 1.29.0).** A `statement:` or `execute <name>:` record ships its text (`message`, passwords
-replaced) only when it is a schema statement. Any other one ships an empty `message`, its `command` and its shape
-(`detail`), as every such record does with `storeRawQueryText: false`. Before 1.29.0 each of them shipped its text.
-- A schema statement is what PostgreSQL logs at `log_statement = ddl`, told by the keyword it starts with: `CREATE`,
-  `ALTER` and `DROP` of any object, `GRANT`, `REVOKE`, `COMMENT`, `SECURITY` (`SECURITY LABEL`), `REASSIGN`
-  (`REASSIGN OWNED`), `IMPORT` (`IMPORT FOREIGN SCHEMA`), `REFRESH` (`REFRESH MATERIALIZED VIEW`) and `CLUSTER`.
-- It is an allow list: a text that starts with any other keyword, with none (a parenthesis, a quoted name) or that is
-  empty ships no text. So what the server logs only at `mod` (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`,
-  `COPY FROM`) or `all` (`SELECT`, `SET`, `CALL`, `DO`, `VACUUM`, `REINDEX`...) ships no text, and neither does what
-  it logs at `ddl` under another keyword: `SELECT ... INTO`, and an `EXPLAIN ANALYZE` of a `CREATE TABLE ... AS`. A
-  `PREPARE` and an `EXECUTE` are logged at the level of the statement they hold, a query or a write.
-- Comments in front are skipped, nested ones as PostgreSQL nests them: their words name no statement.
-- A client can send several statements as one text, and the server logs that text once, whole, when any one of them
-  is to be logged. The text ships only when every statement in it is a schema statement. A statement ends at a `;`
-  outside parentheses, strings, quoted names and comments. A function body written as `BEGIN ATOMIC ...; ... END`
-  reads as several statements, so it ships no text.
-- A text with a cut string, or with a plain string that holds a backslash and whose two possible ends differ (as
-  for the shape, below), ships no text: where its statements end cannot be told.
-- A text that the agent may read differently from PostgreSQL ships no text. Three places, each outside a string, a
-  quoted name and a comment's own text:
-  - a `--` comment with more text after a carriage return on its line. PostgreSQL ends the comment at a carriage
-    return or at a line feed; the agent reads it to the line feed, to remove passwords too. A carriage return that a
-    line feed follows, or that ends the text, changes nothing;
-  - white space other than a space, a tab, a line feed, a carriage return, a form feed or a vertical tab (a no-break
-    space, a line separator);
-  - a character outside ASCII that is no letter and no digit. PostgreSQL takes it as part of a name or of a
-    dollar-quote tag. So an unquoted name with a combining mark (a decomposed accent, a vowel sign of an Indic
-    script) or with a character outside the basic plane ships no text. A name of letters in any alphabet does.
-
-  This holds the text back only. The shape reads such a text as before: it drops what follows the carriage return
-  with the comment, and it takes a dollar-quoted string whose tag holds such a character (`$€$...$€$`) for names,
-  so that string's words ship in the shape as typed.
-- A schema statement's own values ship as typed, a query's among them: `CREATE TABLE t AS SELECT ... WHERE name =
-  '...'`, `CREATE MATERIALIZED VIEW`, a view's or a rule's definition, a column's default, a comment's text. The
-  query of a `CREATE TABLE ... AS` can itself be a write (`AS WITH d AS (DELETE ... RETURNING *) SELECT ...`) or an
-  `EXECUTE` with its arguments: those ship as typed too.
+**Statement text (from 1.29.0).** No statement leaves as typed, with `storeRawQueryText` true or false: a
+`statement:` or `execute <name>:` record ships an empty `message`, its `command` and its shape (`detail`); a pgaudit
+row ships its shape (below); and each text of `pg_stat_statements` ships as its shape (`catalog_statement_text`).
+Before 1.29.0, with `storeRawQueryText: true`, the texts of `pg_stat_statements` shipped as stored and a `statement:`
+or `execute` record's text as logged, both with passwords replaced.
+- The shape is the text with every string and every number replaced by `?`. A string is any quoting (`'...'`,
+  `E'...'`, `U&'...'`, `B'...'`, `X'...'`, `N'...'`, `$$...$$`, `$tag$...$tag$`), with its parts continued on the next
+  lines. A number is digits, a point, `_` and an exponent, with any name glued to it (`1_000`, `0x1F`, `0b1010`,
+  `1e1_0`, `5_E`); a run of ASCII letters glued to it stays a word (`a=1AND b=2`), as 13 and 14 read it. A list of
+  them is one `?`, and so is a list of rows (`VALUES (?), (?)`). Comments are removed and white space collapsed;
+  `$1` placeholders stay, and so do names, quoted ones too.
+- In a statement that starts with `SET`, `ALTER` or `CREATE`, after a `SET` outside parentheses, everything after the
+  first `=` or `TO`, or after the words `TIME ZONE`, up to the statement's end, is one `?`, words too:
+  `ALTER ROLE r SET search_path TO ?`, `SET TIME ZONE ?`.
+- The text is read as PostgreSQL reads it: white space is a space, a tab, a line feed, a carriage return, a form feed
+  or a vertical tab; a `--` comment ends at a line feed or a carriage return; block comments nest; a name or a
+  dollar-quote tag holds any character outside ASCII.
+- Where the agent cannot tell how PostgreSQL read the text from some point on, the shape ends there with `?`, and
+  nothing after it ships: a cut text that ends inside a string, a dollar quote or a dollar-quote tag; a plain string
+  that holds a backslash, when its two possible ends (with `standard_conforming_strings` on and off) differ; a `$`
+  after a number with a name glued to it; a dollar quote whose tag holds a byte the agent could not read as UTF-8
+  (a log of a LATIN1 database: two different tags can read as one).
+- A text that shows it was not read as the server wrote it ships nothing: a `)` that closes no `(`; a text that is not
+  cut and yet ends inside a string, a dollar quote, a block comment or a quoted name; a `$` that starts neither a
+  parameter nor a dollar-quote tag; and a logged statement whose first word (after comments, `(` and `;`) starts no
+  statement of PostgreSQL 13 to 18: `ABORT`, `ALTER`, `ANALYSE`, `ANALYZE`, `BEGIN`, `CALL`, `CHECKPOINT`, `CLOSE`,
+  `CLUSTER`, `COMMENT`, `COMMIT`, `COPY`, `CREATE`, `DEALLOCATE`, `DECLARE`, `DELETE`, `DISCARD`, `DO`, `DROP`,
+  `END`, `EXECUTE`, `EXPLAIN`, `FETCH`, `GRANT`, `IMPORT`, `INSERT`, `LISTEN`, `LOAD`, `LOCK`, `MERGE`, `MOVE`,
+  `NOTIFY`, `PREPARE`, `REASSIGN`, `REFRESH`, `REINDEX`, `RELEASE`, `RESET`, `REVOKE`, `ROLLBACK`, `SAVEPOINT`,
+  `SECURITY`, `SELECT`, `SET`, `SHOW`, `START`, `TABLE`, `TRUNCATE`, `UNLISTEN`, `UPDATE`, `VACUUM`, `VALUES`, `WITH`.
+  PostgreSQL accepts none of these in a whole statement. Such a record counts in `counted.statement_unread`, such a
+  pgaudit statement in `counted.audit_unread`, and such a text of `pg_stat_statements` sends no row. A pgaudit
+  statement needs no such first word: pgaudit logs a function's inner expressions with none.
+- A text is cut when its reader marked it (on RDS, where the line holds `[Your log message was truncated]`, the text
+  ends at that note), and a text of `pg_stat_statements` when it is longer than 4,096 characters (the agent reads
+  `left(query, 4096)`).
+- A `statement:` or `execute` record with a `CONTEXT` was written from inside a function (`RAISE LOG`), not by
+  `log_statement`: it counts in `counted.statement_context`, not shipped. `log_error_verbosity = terse` writes no
+  `CONTEXT`; then such a record is told from a real one only by its first word.
+- What a shape keeps, so a value written there stays: names of tables, columns, roles, cursors, channels,
+  savepoints, prepared statements and settings, quoted aliases (`AS "..."`), a value typed without its quotes (a
+  column name to PostgreSQL), a word where an option takes one (`COPY ... (NULL marker)`, `LOCALE x`), and words of
+  a closed list (`true`, `on`, `csv`, an isolation level).
 
 **Azure's Microsoft Entra line** (from 1.24.0, `azure_files` and `azure_log_analytics` only). For a sign-in with a
 Microsoft Entra token, Azure Database for PostgreSQL writes a line of its own in the session, after `connection
@@ -1045,15 +1059,17 @@ Any other copy counts as `unreadable` and in `counted.forged`. One whose session
 it is gone, or `log_connections` is off), or that names no role, counts in `counted.entra_unverified`. In a log
 directory or through the RDS API the same text is counted as any other line.
 
-**Passwords** are replaced by `<redacted>` in every text the agent ships, the log's and `pg_stat_statements`': the
-string after the word `PASSWORD` (also after `password =` and `password =>`) in any quoting (`'...'`, `E'...'`,
-`U&'...'`, `$tag$...$tag$`); inside any string, a connection string's `password=` value and the password of a
-`postgresql://user:password@host` URI. When the string after `PASSWORD` is cut, everything from the keyword on is
-replaced.
+**Passwords** are replaced by `<redacted>` in every text the agent ships from the log (a failure's text and detail, a
+connection line): the string after the word `PASSWORD` (also after `password =` and `password =>`) in any quoting
+(`'...'`, `E'...'`, `U&'...'`, `$tag$...$tag$`); inside any string, a connection string's `password=` value and the
+password of a `postgresql://user:password@host` URI. When the string after `PASSWORD` is cut, everything from the
+keyword on is replaced. A line ends at a line feed or, from 1.29.0, a carriage return. A statement ships as its shape
+only, where a password's string is `?` as every other.
 
 **pgaudit (from 1.14.0).** A pgaudit line is `AUDIT: AUDIT_TYPE,STATEMENT_ID,SUBSTATEMENT_ID,CLASS,COMMAND,OBJECT_TYPE,
 OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a double quote or a line break.
-- The `PARAMETER` field is never read or shipped.
+- The `PARAMETER` field is never read or shipped. From 1.29.0 a quoted `STATEMENT` field that no comma follows ends at
+  its closing quote, and the line is taken as cut; a line that holds a reader's truncation note is read up to the note.
 - A line with a `CONTEXT` was written from inside a function (`RAISE LOG`), not by pgaudit, which writes none: it is
   counted, never shipped. `log_error_verbosity = terse` writes no `CONTEXT` on any line, so the probe warns about it
   wherever pgaudit is loaded. A line of seven fields (`pgaudit.log_statement` off) is a statement with no text.
@@ -1066,15 +1082,10 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 - Statements of class `READ` and `WRITE` are grouped per minute by (user, database, client address, application,
   class, command, objects, shape), one row per group. On stderr, which carries no application name, the pid takes
   the application's place in the key. The row is the group's first statement, with `event_count` statements.
-- A statement's shape is its text with every string and number (hex, octal and binary ones too) replaced by `?`; a
-  list of them is one `?`, and so is a list of rows (`VALUES (?), (?)`). Comments are removed and white space
-  collapsed; `$1` placeholders stay. A string that is cut ends the shape, and so does a plain string that holds a
-  backslash when its two possible ends (with `standard_conforming_strings` on and off) differ. From 1.19.0, in a
-  statement that starts with `SET`, `ALTER` or `CREATE`, after a `SET` outside parentheses, everything after the
-  first `=` or `TO` outside parentheses, up to the statement's end, is one `?`, words too:
-  `ALTER ROLE r SET search_path TO ?`. The shape is the row's `message`, cut at 16,384 characters, so no value is
-  shipped. Its 64-bit hash, 16 hexadecimal digits, is the row's
-  `detail`. From 1.19.0 both are shipped with or without `storeRawQueryText` (before, the shape only with it).
+- A statement's shape is as above (**Statement text**); the rule for a `SET` is from 1.19.0. The shape is the row's
+  `message`, cut at 16,384 characters, so no value is shipped. Its 64-bit hash, 16 hexadecimal digits, is the row's
+  `detail`. From 1.19.0 both are shipped with or without `storeRawQueryText` (before, the shape only with it). A
+  statement whose text was not read as the server wrote it (above) is counted in `counted.audit_unread`, not grouped.
 - Lines of other classes (`DDL`, `ROLE`, `FUNCTION`, `MISC`) are counted, not shipped: DDL and role changes come
   from `log_statement`.
 - Past 500 shapes of one user in one minute, that user's further statements are grouped without their shape: the
@@ -1092,17 +1103,16 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 | `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, from 1.24.0 `entra_type`, `entra_object_id`, `entra_admin`, `entra_mfa`, `entra_synced`, from 1.26.0 `admin_of`, `noinherit_of`, `noset_of`, then `snapshot_date` |
 | `catalog_grants` | a privilege on a table, a schema or the database, per database and grantor | `object_kind`, `schema_name`, `object_name`, `grantee`, `privilege_type`, from 1.26.0 `is_grantable`, then `snapshot_date`, `database` |
 | `catalog_settings` | a logging setting, per instance; from 1.24.0 also `pgaadauth.enable_group_sync` | `name`, `setting`, `instance`, `snapshot_date` |
-| `catalog_statement_text` | a statement's text, per instance; none with `storeRawQueryText: false` | `queryid`, `query`, `instance`, `snapshot_date` |
+| `catalog_statement_text` | a statement's shape, per instance (from 1.29.0, with or without `storeRawQueryText`; before, its text, and none with `storeRawQueryText: false`) | `queryid`, `query`, `instance`, `snapshot_date` |
 | `catalog_entra_group_members` | from 1.24.0, with `options.entra_group_members: graph`: a member of one of the server's Microsoft Entra groups, and one status row per group | `group_role`, `group_object_id`, `member_object_id`, `member_type`, `member_display_name`, `member_upn`, `snapshot_date` |
 
 - `pg_log`: `application_name` is null for stderr, which carries it only on the connection line; `command` is the
   first keyword of a DDL statement and, for `CREATE`, `ALTER` and `DROP`, the kind of object; `message` and `detail`
-  are cut at 262,144 characters, with `truncated` true; with `storeRawQueryText: false` a DDL record's `message` is
-  empty, and from 1.29.0, with or without it, so is the `message` of a DDL record that is no schema statement
-  (above). From 1.19.0 a DDL record's `detail` is its statement's shape, as a pgaudit row's (below), with or without
-  `storeRawQueryText`: the statement without its `statement:` or `execute <name>:` prefix, every string and number
-  replaced by `?`, comments removed, cut at 16,384 characters (`truncated` true). The shape is of the statement as
-  logged, so a password's string is masked with every other. The count row's `message` is JSON: `records`, `shipped`, `out_of_window`, `unreadable`, `counted` (per
+  are cut at 262,144 characters, with `truncated` true. A DDL record's `message` is empty (from 1.29.0 always;
+  before, with `storeRawQueryText: false`). From 1.19.0 a
+  DDL record's `detail` is its statement's shape (**Statement text**, above), with or without `storeRawQueryText`:
+  the statement without its `statement:` or `execute <name>:` prefix, cut at 16,384 characters, and `truncated` true
+  when it is cut there or its text was. The count row's `message` is JSON: `records`, `shipped`, `out_of_window`, `unreadable`, `counted` (per
   kind), `files`, `bytes`, `first_log` (the start of the oldest log found, when it starts after the window's start)
   and `missing` (why the instance could not be read). From 1.13.0:
   - `preamble`: lines before a file's first record (a new RDS replica's restore output), counted once, in the window
@@ -1124,7 +1134,9 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   From 1.22.0 the count row adds `look_backs` (reads of the log before the window for a session's sign-in),
   `counted.no_user` (records shipped without a user: their session's sign-in was not found) and `counted.forged`;
   `log_bytes` is also given for `azure_files` and `azure_log_analytics`. From 1.24.0, `counted.entra_unverified`
-  (Azure's Microsoft Entra lines that could not be told to be Azure's, above).
+  (Azure's Microsoft Entra lines that could not be told to be Azure's, above). From 1.29.0, `counted.statement_unread`,
+  `counted.statement_context` and `counted.audit_unread` (**Statement text**, above); and a stderr line that is no
+  record's own counts in `unreadable`.
 - `pg_stat_snapshot`: the statement follows the version of the extension installed in `options.database`, not
   the server's (a major upgrade keeps the old version until `ALTER EXTENSION pg_stat_statements UPDATE`): before
   1.9 (PostgreSQL 13) `toplevel`, `dealloc` and `stats_reset` are null, and before 1.8 `total_exec_time` is read
@@ -1198,7 +1210,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 **The statements** are in [`PgSql.cs`](../src/Trailox.Agent/Engines/Postgres/PgSql.cs). Each session sets
 `statement_timeout` 30 s, `lock_timeout` 1 s, `idle_in_transaction_session_timeout` 60 s and
 `default_transaction_read_only`, with application name `trailox-agent`; one connection at a time. No size
-function, no reset of `pg_stat_statements`, and its text only in `catalog_statement_text`.
+function, no reset of `pg_stat_statements`, and its text read only for `catalog_statement_text`, which ships each
+text's shape (from 1.29.0).
 
 **The probe** reports `caps.postgres` in the check-in: `platform` (`rds`, `aurora`, `self_managed`, and from 1.21.0
 `azure` for Azure Database for PostgreSQL flexible server, where the server defines Azure's own setting

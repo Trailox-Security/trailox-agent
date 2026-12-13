@@ -121,7 +121,7 @@ endpoints:
   #     rds_region: eu-west-1
   #     database: postgres                               # where pg_stat_statements is created
   #   collectSessionLog: true
-  #   storeRawQueryText: true                            # false = DDL too ships its command and shape (values as ?) only
+  #   storeRawQueryText: true                            # either way every statement ships as its shape (values as ?)
   #   pollMinutes: 10
   #   backfillDays: 7                                    # RDS keeps log files 3 days by default, 7 at most
   #

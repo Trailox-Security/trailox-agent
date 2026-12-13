@@ -29,8 +29,8 @@ self-managed), and from 1.16.0
 - **PostgreSQL also reads log files:** the server log holds the sign-ins and the DDL, so the agent reads it,
   through the RDS API on Amazon RDS and Aurora or from the log directory on a self-managed server. It ships
   only the connection lines, failed sign-ins and DDL statements, with passwords replaced by `<redacted>`,
-  and counts the other lines. A logged statement that is not DDL ships as its shape only, with every value
-  replaced by `?` (from 1.29.0). See [PostgreSQL](#postgresql).
+  and counts the other lines. From 1.29.0 every statement, in the log or in `pg_stat_statements`, ships as its
+  shape only, with every value replaced by `?`, whatever `storeRawQueryText` says. See [PostgreSQL](#postgresql).
 - **Oracle** text is changed before it ships too: every statement ships as its shape, with every string and number
   replaced by `?`, comments removed and passwords replaced by `<redacted>`, and reads, writes and procedure calls are
   counted per minute and group. Beside its `SELECT`s the agent runs `ALTER SESSION`, on its own session only. See
@@ -47,12 +47,14 @@ self-managed), and from 1.16.0
   sizes. On Snowflake (from 1.11.0) it also includes each user's display name and email, and the
   account's list of credentials (access tokens, key pairs, MFA methods and workload identities: names,
   owners, status and dates, never a secret). On PostgreSQL (from 1.12.0) it also includes the logging
-  settings and the statement texts of `pg_stat_statements`, with passwords replaced. On Oracle (from 1.16.0) it
+  settings and the statements of `pg_stat_statements`, from 1.29.0 as their shapes (before, as their texts with
+  passwords replaced). On Oracle (from 1.16.0) it
   also includes the audit settings and the agent's own limits.
 - **Statement text is optional.** With `storeRawQueryText: false` the text is never selected,
   so it never leaves the database. Snowflake and PostgreSQL still send each statement's shape, its text with
-  every value replaced by `?`. On PostgreSQL (from 1.29.0) a statement in the server log ships its text only
-  when it is DDL, with `storeRawQueryText: true` too: any other logged statement ships its shape alone.
+  every value replaced by `?`. On PostgreSQL (from 1.29.0) the setting changes nothing: with `true` or `false`
+  the agent reads each statement's text inside your network and sends its shape alone, so no statement leaves as
+  typed.
 - `excludedDatabases` is applied in the `SELECT` itself, and what it leaves out depends on the
   engine:
   - **ClickHouse:** statements that touch those databases. The catalog snapshot still lists them.
@@ -112,7 +114,7 @@ be committed. Any other value can be written in the file or taken from the envir
 | `catalog_username`, `catalog_password_env` / `catalog_password_file` | MongoDB Atlas only, optional (1.9.0): the catalog user that lists collections and their sizes, and exactly one place its password comes from. See [MongoDB Atlas](#mongodb-atlas) |
 | `options` | Engine-specific extras (see below) |
 | `collectSessionLog` | Show the source's sign-ins in Trailox (default `true`). With `false`, Trailox shows none: on ClickHouse, Databricks and Redshift the agent is not asked for them, and on Snowflake (`LOGIN_HISTORY`, `SESSIONS`), MongoDB Atlas (connection lines), PostgreSQL (the server log) and Oracle (the audit trail) it still reads them, so that Trailox can show which client and sign-in method each statement came from |
-| `storeRawQueryText` | `false` keeps statement text inside your network (default `true`) |
+| `storeRawQueryText` | `false` keeps statement text inside your network (default `true`). On PostgreSQL (from 1.29.0) statement text stays inside your network either way |
 | `excludedDatabases` | Databases left out of what is shipped; what that covers depends on the engine (see [What leaves your network](#what-leaves-your-network)) |
 | `pollMinutes` | How often Trailox collects the database, 1-1440 minutes. Optional; Trailox's default is 10 for ClickHouse and MongoDB, 60 for Databricks and Snowflake, 180 for Redshift. **Used when Trailox first registers the source**: after that its setting in Trailox decides, and Trailox warns when this file differs. **On Snowflake a shorter poll needs a larger daily credit cap** than the setup script sets (6 credits for 60 minutes, 72 for 5), or Snowflake suspends the warehouse. From 1.4.0 |
 | `backfillDays` | How far back the first collection reads, 0-365 days (default 30). **Used only when Trailox first registers the source**; changing it later re-reads nothing. From 1.4.0 |
@@ -403,37 +405,33 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     `pg_stat_user_indexes` per table), on each server and in each database: names and numbers, never a row;
   - daily: tables (sizes from the planner's `relpages`, never a size function), columns (1,000 tables per
     statement), roles and their memberships, grants, the logging settings of each server, and the statement
-    texts of `pg_stat_statements`. From 1.24.0 each role also carries what Azure's Microsoft Entra label says of it
-    (below).
+    texts of `pg_stat_statements`, read to send their shapes. From 1.24.0 each role also carries what Azure's
+    Microsoft Entra label says of it (below).
 - **What leaves your network:** connection lines (user, database, client address and port, application),
   failed sign-ins with the server's detail (the `pg_hba.conf` line that matched, or that the role does not
-  exist), on Azure (from 1.24.0) Azure's own line for a Microsoft Entra sign-in, DDL statements, and per window one
-  row that counts the other lines it read. Passwords in any text
-  (`PASSWORD '...'`, password verifiers, connection strings) are replaced by `<redacted>` before anything is
-  sent. Never application error text or a statement's parameters. Each statement also ships its shape (from
-  1.19.0): its text with every string and number replaced by `?` and comments removed. With
-  `storeRawQueryText: false` a DDL statement ships its command (`CREATE TABLE`) and its shape only, and the
-  statement texts of `pg_stat_statements` are not read.
-  - **Only DDL ships its text from the log (from 1.29.0).** With `log_statement = mod` or `all` the server also
-    logs writes, or every statement. Such a statement (`INSERT`, `UPDATE`, `DELETE`, `SELECT`, `COPY`, `CALL`,
-    `DO`, `SET`...) ships its command and its shape only, whatever `storeRawQueryText` says: its strings and
-    numbers leave as `?`. Before 1.29.0 it shipped as typed, with passwords replaced.
-  - DDL is what PostgreSQL itself logs at `log_statement = ddl`, by the keyword a statement starts with: `CREATE`,
-    `ALTER` and `DROP` of any object, `GRANT`, `REVOKE`, `COMMENT`, `SECURITY LABEL`, `REASSIGN OWNED`,
-    `IMPORT FOREIGN SCHEMA`, `REFRESH MATERIALIZED VIEW` and `CLUSTER`. A statement that starts with any other
-    keyword ships no text. That goes for `SELECT ... INTO` a new table and `EXPLAIN ANALYZE CREATE TABLE ... AS`
-    too, which the server also logs at `ddl`.
-  - A client can send several statements as one text, and the server logs that text once, whole, when any one of
-    them is to be logged. It ships its text only when every statement in it is DDL: `CREATE TABLE ...; INSERT
-    ...` ships as a shape.
-  - Where the agent may read a text differently from PostgreSQL, the text ships as a shape too: a `--` comment
-    with more text after a carriage return on its line, white space that is not PostgreSQL's (a no-break
-    space), or, outside strings, quoted names and comments, a character outside ASCII that is no letter and no
-    digit. So DDL with an unquoted name that holds a combining mark ships no text. See
-    [docs/PROTOCOL.md](docs/PROTOCOL.md) for what the shape does with such a text.
-  - A DDL statement keeps its own values as typed, a query's too: `CREATE TABLE ... AS SELECT ... WHERE name =
-    '...'` (its query can also be a write in a `WITH`, or an `EXECUTE` with its arguments), a view's definition,
-    a column's default, a comment's text.
+  exist), on Azure (from 1.24.0) Azure's own line for a Microsoft Entra sign-in, DDL statements as their command
+  (`CREATE TABLE`) and shape, the shapes of the statements of `pg_stat_statements`, and per window one row that
+  counts the other lines it read. Passwords in any text (`PASSWORD '...'`, password verifiers, connection
+  strings) are replaced by `<redacted>` before anything is sent. Never application error text or a statement's
+  parameters.
+  - **No statement leaves as typed (from 1.29.0),** with `storeRawQueryText` true or false. A statement's shape
+    is its text with every string and number replaced by `?` and comments removed. Before 1.29.0, with
+    `storeRawQueryText: true`, a statement in the log and the statements of `pg_stat_statements` shipped as typed,
+    with passwords replaced. With `storeRawQueryText: false` the agent now reads the texts of `pg_stat_statements`
+    too, once a day, to send their shapes.
+  - The agent reads a text as PostgreSQL reads it. Where it cannot tell how PostgreSQL read a text from some
+    point on (a text cut by its reader, a string with a backslash whose end depends on
+    `standard_conforming_strings`, a dollar-quote tag with a byte that is not UTF-8), the shape ends there with
+    `?`. A text that shows it was not read as the server wrote it (a `)` that closes nothing, a string that never
+    ends in a text that is not cut, a first word that starts no statement) ships nothing: in the log it is counted,
+    from `pg_stat_statements` it sends no row. A statement that a function wrote to the log (`RAISE LOG`, a record
+    with a `CONTEXT`) is counted too.
+  - In the log file only the record's own lines are read: PostgreSQL starts each further line of a record with a
+    TAB. A line with neither the prefix nor a TAB ends the record before it: it and the lines after it, up to the
+    next record, are counted and join none.
+  - A shape keeps names, so a value written as a name stays: a table, role or setting named after a person, a
+    quoted alias (`AS "..."`), a value typed without its quotes (PostgreSQL reads it as a column name). See
+    [docs/PROTOCOL.md](docs/PROTOCOL.md) for the whole rule.
 - **Account:** a role with `LOGIN`, `CONNECTION LIMIT 2`, and membership in `pg_read_all_stats` and
   `pg_read_all_settings`, and nothing else. The agent's sessions run with `statement_timeout` 30 s,
   `lock_timeout` 1 s and read-only transactions, and use one connection at a time.
