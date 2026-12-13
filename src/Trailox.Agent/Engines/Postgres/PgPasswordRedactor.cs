@@ -76,7 +76,7 @@ public static class PgPasswordRedactor
                 case TokenKind.Space:
                 case TokenKind.Comment:
                     output.Append(text);
-                    broken |= text.Contains('\n');
+                    broken |= text.IndexOfAny('\n', '\r') >= 0;
                     i = token.End;
                     continue;
                 case TokenKind.Literal when reach > 0 || argDepth > 0 || (continues && broken):
@@ -187,18 +187,23 @@ public static class PgPasswordRedactor
     }
 
     /// <param name="Plain">A standard string, '...' with no E or U&amp; prefix.</param>
+    /// <param name="Terminated">False for a string, a dollar quote, a quoted name or a block comment that the text ends inside.</param>
     internal readonly record struct Token(TokenKind Kind, int End, string? Word = null, bool Terminated = true, bool Plain = false);
 
-    /// <summary>Just enough of PostgreSQL's lexer to tell a password's string from the words and strings around it.</summary>
+    /// <summary>
+    /// Just enough of PostgreSQL's lexer to tell a password's string from the words and strings around it, and a value
+    /// from a name: its white space, its line ends (LF and CR), its names (every character above U+007F is a letter to
+    /// it) and its dollar tags are PostgreSQL's own.
+    /// </summary>
     internal static class Lexer
     {
         public static Token Next(string s, int i)
         {
             var c = s[i];
-            if (char.IsWhiteSpace(c))
+            if (Space(c))
             {
                 var j = i;
-                while (j < s.Length && char.IsWhiteSpace(s[j]))
+                while (j < s.Length && Space(s[j]))
                 {
                     j++;
                 }
@@ -206,12 +211,13 @@ public static class PgPasswordRedactor
             }
             if (c == '-' && At(s, i + 1, '-'))
             {
-                var j = s.IndexOf('\n', i);
-                return new Token(TokenKind.Comment, j < 0 ? s.Length : j);
+                var j = s.AsSpan(i).IndexOfAny('\n', '\r');
+                return new Token(TokenKind.Comment, j < 0 ? s.Length : i + j);
             }
             if (c == '/' && At(s, i + 1, '*'))
             {
-                return new Token(TokenKind.Comment, BlockCommentEnd(s, i));
+                var end = BlockCommentEnd(s, i);
+                return new Token(TokenKind.Comment, end < 0 ? s.Length : end, Terminated: end >= 0);
             }
             if (c == '\'')
             {
@@ -227,7 +233,8 @@ public static class PgPasswordRedactor
             }
             if (c == '$' && DollarTag(s, i) is { } tag)
             {
-                var close = s.IndexOf(tag, i + tag.Length, StringComparison.Ordinal);
+                // An empty tag: the text ends inside an opening tag.
+                var close = tag.Length == 0 ? -1 : s.IndexOf(tag, i + tag.Length, StringComparison.Ordinal);
                 return close < 0
                     ? new Token(TokenKind.Literal, s.Length, Terminated: false)
                     : new Token(TokenKind.Literal, close + tag.Length);
@@ -236,10 +243,10 @@ public static class PgPasswordRedactor
             {
                 return QuotedIdentifier(s, i);
             }
-            if (char.IsLetter(c) || c == '_')
+            if (NameStart(c))
             {
                 var j = i;
-                while (j < s.Length && (char.IsLetterOrDigit(s[j]) || s[j] is '_' or '$'))
+                while (j < s.Length && NameCont(s[j]))
                 {
                     j++;
                 }
@@ -249,6 +256,14 @@ public static class PgPasswordRedactor
         }
 
         private static bool At(string s, int i, char c) => i < s.Length && s[i] == c;
+
+        /// <summary>PostgreSQL's white space. VT is white space from 17 on; before 17 a VT outside a string is a syntax error.</summary>
+        public static bool Space(char c) => c is ' ' or '\t' or '\n' or '\r' or '\f' or '\v';
+
+        /// <summary>The first character of a name: an ASCII letter, '_', or any character above U+007F.</summary>
+        public static bool NameStart(char c) => char.IsAsciiLetter(c) || c == '_' || c > '\u007F';
+
+        public static bool NameCont(char c) => NameStart(c) || char.IsAsciiDigit(c) || c == '$';
 
         /// <summary>A quoted identifier, as a word: "password" in OPTIONS ("password" '...') is still the password's name.</summary>
         private static Token QuotedIdentifier(string s, int i)
@@ -265,13 +280,12 @@ public static class PgPasswordRedactor
                         j += 2;
                         continue;
                     }
-                    j++;
-                    break;
+                    return new Token(TokenKind.Word, j + 1, name.ToString());
                 }
                 name.Append(s[j]);
                 j++;
             }
-            return new Token(TokenKind.Word, j, name.ToString());
+            return new Token(TokenKind.Word, j, name.ToString(), Terminated: false);
         }
 
         /// <summary>
@@ -302,7 +316,10 @@ public static class PgPasswordRedactor
             return new Token(TokenKind.Literal, s.Length, Terminated: false);
         }
 
-        /// <summary>$$ or $tag$ at <paramref name="i"/>: the tag is letters, digits and '_', not starting with a digit.</summary>
+        /// <summary>
+        /// $$ or $tag$ at <paramref name="i"/>: the tag is a name's characters less '$', not starting with a digit. Empty when
+        /// the text ends inside the tag; null when the '$' starts no tag.
+        /// </summary>
         private static string? DollarTag(string s, int i)
         {
             var j = i + 1;
@@ -310,13 +327,14 @@ public static class PgPasswordRedactor
             {
                 return null;
             }
-            while (j < s.Length && (char.IsLetterOrDigit(s[j]) || s[j] == '_'))
+            while (j < s.Length && (NameStart(s[j]) || char.IsAsciiDigit(s[j])))
             {
                 j++;
             }
-            return j < s.Length && s[j] == '$' ? s[i..(j + 1)] : null;
+            return j >= s.Length ? "" : s[j] == '$' ? s[i..(j + 1)] : null;
         }
 
+        /// <summary>Where a block comment ends, or -1 when the text ends inside it.</summary>
         private static int BlockCommentEnd(string s, int i)
         {
             // PostgreSQL's block comments nest.
@@ -343,7 +361,7 @@ public static class PgPasswordRedactor
                     j++;
                 }
             }
-            return s.Length;
+            return -1;
         }
     }
 }

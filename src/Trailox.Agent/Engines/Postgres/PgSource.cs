@@ -320,7 +320,7 @@ public sealed class PgSource : IEngineSource
             if (_rds != null)
             {
                 // RDS writes its own prefix, which names the user on every line.
-                var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
+                var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
                     _english, _rotationMinutes);
                 await window.ReadAsync(new RdsLogReader(_rds, instance.Id, callsPerSecond, budget: _budget), ct);
                 window.WriteCounts();
@@ -336,7 +336,7 @@ public sealed class PgSource : IEngineSource
             else
             {
                 var directory = new PgLogDirectory(_logDirectory!);
-                var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
+                var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
                     _english, _collectorOff ? 0 : _rotationMinutes, _prefix, SessionsOf(instance), directory);
                 await window.ReadAsync(directory, ct);
                 window.WriteCounts();
@@ -370,7 +370,7 @@ public sealed class PgSource : IEngineSource
             throw new SourceException($"Azure has not written the whole window to {instance.Id}'s log files yet") { NotYetPublished = true };
         }
         var log = Copied(reader, instance, copy);
-        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
+        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
             _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
         await window.ReadAsync(log, ct);
         window.WriteCounts();
@@ -419,7 +419,7 @@ public sealed class PgSource : IEngineSource
                     + "the last logfiles.retention_days");
         }
         var log = Copied(reader, instance, copy);
-        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, _endpoint.StoreRawQueryText, rows.Sink, rows,
+        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
             _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
         await window.ReadAsync(log, ct);
         window.WriteCounts();

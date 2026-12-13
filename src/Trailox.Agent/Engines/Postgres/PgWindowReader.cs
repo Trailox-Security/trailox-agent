@@ -10,10 +10,9 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <summary>
 /// The <c>pg_log</c> rows of one instance for one window [start, end). Each record belongs to the window by its own
 /// time. A record of a shipped kind (<see cref="PgRecordKinds.Shipped"/>) becomes a row, its text redacted and cut at
-/// <see cref="MaxTextChars"/>; a statement record also carries its shape (<see cref="PgStatementShape"/>) as its
-/// detail, and its text only when it is a schema statement (<see cref="PgSchemaStatement"/>). pgaudit's READ and WRITE
-/// lines become statements, one row per minute and shape (<see cref="PgAuditGroups"/>). Every other record is only
-/// counted. One count row per instance and window closes the read: what was counted, what could not be read, and
+/// <see cref="MaxTextChars"/>; a statement record never carries its text, only its command and its shape
+/// (<see cref="PgStatementShape"/>) as its detail. pgaudit's READ and WRITE lines become statements, one row per minute
+/// and shape (<see cref="PgAuditGroups"/>). Every other record is only counted. One count row per instance and window closes the read: what was counted, what could not be read, and
 /// whether the log before the window's start was found.
 /// </summary>
 /// <remarks>
@@ -38,7 +37,6 @@ public sealed class PgWindowReader
     private readonly string _instance;
     private readonly long _start;
     private readonly long _end;
-    private readonly bool _shipText;
     private readonly bool _english;
     private readonly long _rotationMicros;
     private readonly RowSink _sink;
@@ -69,10 +67,6 @@ public sealed class PgWindowReader
     private long? _readFrom;
     private int _lookBacks;
 
-    /// <param name="shipText">
-    /// The source's <c>storeRawQueryText</c>: when false, a statement record ships its command and shape, never its text.
-    /// When true, only a schema statement's text is shipped (<see cref="PgSchemaStatement"/>).
-    /// </param>
     /// <param name="rows">The upload's pipe, flushed as rows build up; null when the rows go to memory.</param>
     /// <param name="english">
     /// The server writes its log in English (<c>lc_messages</c>, from the probe). When it does not, a LOG record of no kind
@@ -89,7 +83,7 @@ public sealed class PgWindowReader
     /// </param>
     /// <param name="lines">Where a look-back reads the log before the window, for a session that signed in before it.</param>
     /// <param name="azureFile">The lines are Azure's server log download (<see cref="PgAzureLine"/>).</param>
-    public PgWindowReader(string instance, long startMicros, long endMicros, bool shipText, RowSink sink, RowWriter? rows = null,
+    public PgWindowReader(string instance, long startMicros, long endMicros, RowSink sink, RowWriter? rows = null,
         bool english = true, int rotationMinutes = 0, PgLineFormat? prefix = null, PgSessionMap? sessions = null,
         IPgLogLines? lines = null, bool azureFile = false)
     {
@@ -100,7 +94,6 @@ public sealed class PgWindowReader
         _instance = instance;
         _start = startMicros;
         _end = endMicros;
-        _shipText = shipText;
         _english = english;
         _rotationMicros = Math.Max(0, rotationMinutes) * 60_000_000L;
         _sink = sink;
@@ -180,12 +173,65 @@ public sealed class PgWindowReader
         }
         if (!PgRecordKinds.Shipped(kind))
         {
-            var key = kind == PgRecordKind.Other && r.Level == "LOG" && !_english ? "unrecognised" : kind.ToString().ToLowerInvariant();
-            _counted[key] = _counted.GetValueOrDefault(key) + 1;
+            Count(kind == PgRecordKind.Other && r.Level == "LOG" && !_english ? "unrecognised" : kind.ToString().ToLowerInvariant());
             return;
         }
-        Write(r, kind);
+        if (kind is PgRecordKind.Statement or PgRecordKind.Execute)
+        {
+            if (Statement(r) is not { } statement)
+            {
+                return;
+            }
+            // Never the text, and never the DETAIL (a statement's bound values, "Parameters: $1 = ..."): the command, and
+            // the shape in the detail column, as a pgaudit row's message has it.
+            Write(r, "", statement.Shape, statement.Command, statement.Truncated);
+        }
+        else
+        {
+            var truncated = r.Message.Contains(RdsLogReader.TruncatedNote, StringComparison.Ordinal);
+            var message = Cut(PgPasswordRedactor.Redact(r.Message), ref truncated);
+            Write(r, message, Cut(PgPasswordRedactor.Redact(r.Detail), ref truncated), "", truncated);
+        }
         _shipped++;
+    }
+
+    private void Count(string key) => _counted[key] = _counted.GetValueOrDefault(key) + 1;
+
+    /// <summary>
+    /// A statement record's shape (<see cref="PgStatementShape"/>) and command, or null, the reason counted, when it is not
+    /// sent: one a function wrote (a CONTEXT follows it; a statement PostgreSQL ran has none), or a text that is not one
+    /// statement as PostgreSQL read it (<see cref="PgCommand.StartsStatement"/>, <see cref="PgStatementShape.Read"/>).
+    /// </summary>
+    /// <remarks>
+    /// 🔴 THE SHAPE OF THE STATEMENT AS LOGGED, NEVER OF THE REDACTED TEXT. The shape masks every string, a password's
+    ///    too. The redactor reads on past a string whose end is in doubt (a backslash in a plain string), so the text
+    ///    after it can hold a value as words; the shape stops there instead. It is cut where a pgaudit row's is, so that a
+    ///    statement logged both ways has one shape.
+    /// </remarks>
+    private (string Shape, string Command, bool Truncated)? Statement(PgLogRecord r)
+    {
+        if (r.HasContext)
+        {
+            Count("statement_context");
+            return null;
+        }
+        var statement = PgRecordKinds.StatementText(BeforeNote(r.Message, out var cut));
+        var shape = PgCommand.StartsStatement(statement) ? PgStatementShape.Read(statement, cut) : null;
+        if (shape == null)
+        {
+            Count("statement_unread");
+            return null;
+        }
+        var longer = shape.Length > PgAuditGroups.MaxShapeChars;
+        return (longer ? shape[..PgAuditGroups.MaxShapeChars] : shape, PgCommand.Of(statement), cut || longer);
+    }
+
+    /// <summary>A text up to a reader's note that it cut the text there (<see cref="RdsLogReader.TruncatedNote"/>).</summary>
+    internal static string BeforeNote(string text, out bool cut)
+    {
+        var note = text.IndexOf(RdsLogReader.TruncatedNote, StringComparison.Ordinal);
+        cut = note >= 0;
+        return cut ? text[..note] : text;
     }
 
     private void AddAudit(PgLogRecord r)
@@ -193,16 +239,16 @@ public sealed class PgWindowReader
         if (r.HasContext)
         {
             // Written from inside a function (RAISE LOG 'AUDIT: ...'): anyone's text, never pgaudit's.
-            _counted["audit_context"] = _counted.GetValueOrDefault("audit_context") + 1;
+            Count("audit_context");
         }
-        else if (PgAuditLine.Parse(r.Message) is not { } line)
+        else if (PgAuditLine.Parse(BeforeNote(r.Message, out var cut)) is not { } line)
         {
-            _counted["audit_unreadable"] = _counted.GetValueOrDefault("audit_unreadable") + 1;
+            Count("audit_unreadable");
         }
-        else if (!_audit.Add(r, line))
+        else if (!_audit.Add(r, cut ? line with { Truncated = true } : line))
         {
             // Another class than READ and WRITE: DDL and role changes already come from log_statement.
-            _counted["audit"] = _counted.GetValueOrDefault("audit") + 1;
+            Count("audit");
         }
     }
 
@@ -486,6 +532,10 @@ public sealed class PgWindowReader
     public void WriteCounts()
     {
         _audit.Finish();
+        if (_audit.UnreadStatements > 0)
+        {
+            _counted["audit_unread"] = _audit.UnreadStatements;
+        }
         var counts = new Dictionary<string, object?>
         {
             ["records"] = _records,
@@ -637,26 +687,8 @@ public sealed class PgWindowReader
         done.Clear();
     }
 
-    private void Write(PgLogRecord r, PgRecordKind kind)
+    private void Write(PgLogRecord r, string message, string detail, string command, bool truncated)
     {
-        var truncated = r.Message.Contains(RdsLogReader.TruncatedNote, StringComparison.Ordinal);
-        string message, detail, command = "";
-        if (kind is PgRecordKind.Statement or PgRecordKind.Execute)
-        {
-            var statement = PgRecordKinds.StatementText(r.Message);
-            command = PgCommand.Of(statement);
-            // Only a schema statement's text leaves. Any other statement leaves as its command and shape, as with the text off.
-            message = _shipText && PgSchemaStatement.Is(statement) ? Cut(PgPasswordRedactor.Redact(r.Message), ref truncated) : "";
-            // The DETAIL of a statement record is its bound values ("Parameters: $1 = ..."): never shipped. The column
-            // carries the statement's shape instead, with or without the text, as a pgaudit row's message does.
-            detail = Shape(statement, ref truncated);
-        }
-        else
-        {
-            message = Cut(PgPasswordRedactor.Redact(r.Message), ref truncated);
-            detail = Cut(PgPasswordRedactor.Redact(r.Detail), ref truncated);
-        }
-
         var w = _sink.Writer;
         w.WriteStartObject();
         w.WriteString("instance"u8, _instance);
@@ -745,26 +777,6 @@ public sealed class PgWindowReader
         w.WriteNumber("event_count"u8, count);
     }
 
-    /// <summary>
-    /// A statement record's shape (<see cref="PgStatementShape"/>), cut where a pgaudit row's is, so that a statement
-    /// logged both ways has one shape.
-    /// </summary>
-    /// <remarks>
-    /// 🔴 THE SHAPE OF THE STATEMENT AS LOGGED, NEVER OF THE REDACTED TEXT. The shape masks every string, a password's
-    ///    too. The redactor reads on past a string whose end is in doubt (a backslash in a plain string), so the text
-    ///    after it can hold a value as words; the shape stops there instead.
-    /// </remarks>
-    private static string Shape(string statement, ref bool truncated)
-    {
-        var shape = PgStatementShape.Of(statement);
-        if (shape.Length <= PgAuditGroups.MaxShapeChars)
-        {
-            return shape;
-        }
-        truncated = true;
-        return shape[..PgAuditGroups.MaxShapeChars];
-    }
-
     private static string Cut(string text, ref bool truncated)
     {
         if (text.Length <= MaxTextChars)
@@ -786,7 +798,10 @@ public sealed class PgWindowReader
         DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", CultureInfo.InvariantCulture);
 }
 
-/// <summary>The command of a statement: its first keyword, and for CREATE, ALTER and DROP the kind of object.</summary>
+/// <summary>
+/// The command of a statement: its first keyword, and for CREATE, ALTER and DROP the kind of object. The text is read
+/// with the shape's lexer, so comments are skipped as PostgreSQL skips them (nested ones, a <c>--</c> one that a CR ends).
+/// </summary>
 public static class PgCommand
 {
     private const int MaxLength = 64;
@@ -801,73 +816,88 @@ public static class PgCommand
 
     private static readonly (string First, string Second)[] Phrases = { ("USER", "MAPPING"), ("DEFAULT", "PRIVILEGES") };
 
-    private static string NextWord(string sql, int i)
+    /// <summary>The words a statement of PostgreSQL 13 to 18 starts with (MERGE from 15), from the grammar's statement rule.</summary>
+    private static readonly HashSet<string> FirstWords = new(StringComparer.OrdinalIgnoreCase)
     {
-        while (i < sql.Length && char.IsWhiteSpace(sql[i]))
+        "ABORT", "ALTER", "ANALYSE", "ANALYZE", "BEGIN", "CALL", "CHECKPOINT", "CLOSE", "CLUSTER", "COMMENT", "COMMIT", "COPY",
+        "CREATE", "DEALLOCATE", "DECLARE", "DELETE", "DISCARD", "DO", "DROP", "END", "EXECUTE", "EXPLAIN", "FETCH", "GRANT",
+        "IMPORT", "INSERT", "LISTEN", "LOAD", "LOCK", "MERGE", "MOVE", "NOTIFY", "PREPARE", "REASSIGN", "REFRESH", "REINDEX",
+        "RELEASE", "RESET", "REVOKE", "ROLLBACK", "SAVEPOINT", "SECURITY", "SELECT", "SET", "SHOW", "START", "TABLE",
+        "TRUNCATE", "UNLISTEN", "UPDATE", "VACUUM", "VALUES", "WITH",
+    };
+
+    /// <summary>
+    /// Whether the text starts as a statement does: after white space, comments, '(' and ';', with a word a statement starts
+    /// with, or with nothing more. A logged statement that starts otherwise is not a statement PostgreSQL ran (a record that
+    /// starts inside another one's text).
+    /// </summary>
+    public static bool StartsStatement(string sql)
+    {
+        var i = 0;
+        while (i < sql.Length)
         {
-            i++;
+            var token = PgPasswordRedactor.Lexer.Next(sql, i);
+            switch (token.Kind)
+            {
+                case PgPasswordRedactor.TokenKind.Space:
+                case PgPasswordRedactor.TokenKind.Comment:
+                case PgPasswordRedactor.TokenKind.Other when sql[i] is '(' or ';':
+                    i = token.End;
+                    continue;
+                case PgPasswordRedactor.TokenKind.Word:
+                    return sql[i] != '"' && FirstWords.Contains(token.Word!);
+                default:
+                    return false;
+            }
         }
-        var j = i;
-        while (j < sql.Length && (char.IsLetter(sql[j]) || sql[j] == '_'))
+        return true;
+    }
+
+    /// <summary>The keyword at <paramref name="i"/>, upper-cased, after white space and comments; null when none is there.</summary>
+    private static (string Word, int End)? Keyword(string sql, int i)
+    {
+        while (i < sql.Length)
         {
-            j++;
+            var token = PgPasswordRedactor.Lexer.Next(sql, i);
+            if (token.Kind is PgPasswordRedactor.TokenKind.Space or PgPasswordRedactor.TokenKind.Comment)
+            {
+                i = token.End;
+                continue;
+            }
+            // Keywords are ASCII letters and '_': a quoted name, a string or a name of other characters is none.
+            return token is { Kind: PgPasswordRedactor.TokenKind.Word, Word: { } word } && sql[i] != '"' && word.All(c => char.IsAsciiLetter(c) || c == '_')
+                ? (word.ToUpperInvariant(), token.End)
+                : null;
         }
-        return sql[i..j].ToUpperInvariant();
+        return null;
     }
 
     public static string Of(string sql)
     {
         var words = new List<string>(2);
         var i = 0;
-        while (i < sql.Length && words.Count < 2)
+        while (words.Count < 2 && Keyword(sql, i) is { } next)
         {
-            var c = sql[i];
-            if (char.IsWhiteSpace(c))
+            var (word, end) = next;
+            if (words.Count == 0)
             {
-                i++;
-            }
-            else if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
-            {
-                var nl = sql.IndexOf('\n', i);
-                i = nl < 0 ? sql.Length : nl + 1;
-            }
-            else if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
-            {
-                var close = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                i = close < 0 ? sql.Length : close + 2;
-            }
-            else if (char.IsLetter(c))
-            {
-                var j = i;
-                while (j < sql.Length && (char.IsLetter(sql[j]) || sql[j] == '_'))
+                words.Add(word);
+                if (!TakesObject.Contains(word))
                 {
-                    j++;
-                }
-                var word = sql[i..j].ToUpperInvariant();
-                if (words.Count == 0)
-                {
-                    words.Add(word);
-                    if (!TakesObject.Contains(word))
-                    {
-                        break;
-                    }
-                }
-                else if (Phrases.FirstOrDefault(p => p.First == word && NextWord(sql, j) == p.Second) is { First: not null } phrase)
-                {
-                    // CREATE USER MAPPING holds a foreign server's credentials, not a role; ALTER DEFAULT PRIVILEGES is grants.
-                    words.Add(phrase.First + " " + phrase.Second);
                     break;
                 }
-                else if (!Modifiers.Contains(word))
-                {
-                    words.Add(word);
-                }
-                i = j;
             }
-            else
+            else if (Phrases.FirstOrDefault(p => p.First == word && Keyword(sql, end)?.Word == p.Second) is { First: not null } phrase)
             {
+                // CREATE USER MAPPING holds a foreign server's credentials, not a role; ALTER DEFAULT PRIVILEGES is grants.
+                words.Add(phrase.First + " " + phrase.Second);
                 break;
             }
+            else if (!Modifiers.Contains(word))
+            {
+                words.Add(word);
+            }
+            i = end;
         }
         var command = string.Join(' ', words);
         return command.Length <= MaxLength ? command : command[..MaxLength];

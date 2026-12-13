@@ -115,7 +115,7 @@ public class AzureLogFilesTests
         Assert.NotEmpty(shipped);
         Assert.All(shipped, r => Assert.NotEqual("", S(r, "user")));
         Assert.All(rows, r => Assert.Equal("orders", S(r, "instance")));
-        Assert.Contains(shipped, r => S(r, "message") == "statement: CREATE SCHEMA IF NOT EXISTS shop" && S(r, "user") == "dbadmin");
+        Assert.Contains(shipped, r => S(r, "detail") == "CREATE SCHEMA IF NOT EXISTS shop" && S(r, "user") == "dbadmin");
         var counts = JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement;
         Assert.Equal(1, counts.GetProperty("files").GetInt32());
         Assert.Equal(1, azure.Lists);

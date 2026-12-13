@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Data.Common;
 using System.Globalization;
 using System.Text.Json;
 using Azure.Core;
@@ -322,7 +323,7 @@ public sealed class PgCatalog
             }
             try
             {
-                await WriteAsync(conn, sql, output, ct, PlatformOwn, null, ("instance", (object?)instance.Id), ("taken_at", (object?)null));
+                await WriteAsync(conn, sql, output, ct, PlatformOwn, ("instance", (object?)instance.Id), ("taken_at", (object?)null));
                 read++;
             }
             catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.UndefinedFunction or PostgresErrorCodes.UndefinedTable
@@ -349,22 +350,21 @@ public sealed class PgCatalog
         });
     }
 
-    /// <summary><c>catalog_statement_text</c>, from every instance: a statement run only on a replica has its text only there. Passwords are removed.</summary>
+    /// <summary>
+    /// <c>catalog_statement_text</c>, from every instance: a statement run only on a replica has its text only there. Each
+    /// text leaves as its shape (<see cref="PgStatementShape"/>), whatever <c>storeRawQueryText</c> says.
+    /// </summary>
     public async Task StatementTextAsync(IReadOnlyList<PgInstance> instances, RowWriter output, CancellationToken ct)
     {
-        if (!_endpoint.StoreRawQueryText)
-        {
-            return;
-        }
         var date = Today();
         await EachInstanceAsync(instances, async instance =>
         {
             await using var conn = await OpenAsync(instance.Host, _database, ct);
             try
             {
-                await WriteAsync(conn, PgSql.StatementText, output, ct, PlatformOwn,
-                    (column, text) => column == "query" ? PgPasswordRedactor.Redact(text) : text,
-                    ("instance", (object?)instance.Id), ("snapshot_date", (object?)date));
+                await using var cmd = Command(conn, PgSql.StatementText, PlatformOwn);
+                await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+                await WriteShapesAsync(reader, output, instance.Id, date, ct);
             }
             catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.UndefinedFunction or PostgresErrorCodes.ObjectNotInPrerequisiteState)
             {
@@ -433,7 +433,7 @@ public sealed class PgCatalog
         {
             try
             {
-                var rows = await WriteAsync(conn, PgSql.TableStats, output, ct, new object[] { PgSql.MaxTableStatsPerDatabase }, null,
+                var rows = await WriteAsync(conn, PgSql.TableStats, output, ct, new object[] { PgSql.MaxTableStatsPerDatabase },
                     ("database", (object?)database), ("instance", (object?)instance.Id), ("taken_at", (object?)null));
                 if (AtLimit(rows, PgSql.MaxTableStatsPerDatabase))
                 {
@@ -541,12 +541,12 @@ public sealed class PgCatalog
         var platformOwn = new object[] { PgPlatform.Users(Platform) };
         try
         {
-            await WriteAsync(conn, PgSql.Users, output, ct, platformOwn, null, ("snapshot_date", (object?)date));
+            await WriteAsync(conn, PgSql.Users, output, ct, platformOwn, ("snapshot_date", (object?)date));
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege)
         {
             // pg_shseclabel kept from the role: the privilege is checked before the first row, so none was written.
-            await WriteAsync(conn, PgSql.UsersWithoutLabels, output, ct, platformOwn, null, ("snapshot_date", (object?)date));
+            await WriteAsync(conn, PgSql.UsersWithoutLabels, output, ct, platformOwn, ("snapshot_date", (object?)date));
         }
     }
 
@@ -616,11 +616,11 @@ public sealed class PgCatalog
                 switch (stream)
                 {
                     case Protocol.ProtocolInfo.Streams.CatalogTables:
-                        listCut |= AtLimit(await WriteAsync(conn, PgSql.Tables, output, ct, new object[] { PgSql.MaxTablesPerDatabase }, null, date, db),
+                        listCut |= AtLimit(await WriteAsync(conn, PgSql.Tables, output, ct, new object[] { PgSql.MaxTablesPerDatabase }, date, db),
                             PgSql.MaxTablesPerDatabase);
                         break;
                     case Protocol.ProtocolInfo.Streams.CatalogGrants:
-                        listCut |= AtLimit(await WriteAsync(conn, PgSql.Grants, output, ct, new object[] { PgSql.MaxGrantsPerDatabase }, null, date, db),
+                        listCut |= AtLimit(await WriteAsync(conn, PgSql.Grants, output, ct, new object[] { PgSql.MaxGrantsPerDatabase }, date, db),
                             PgSql.MaxGrantsPerDatabase);
                         break;
                     case Protocol.ProtocolInfo.Streams.CatalogColumns:
@@ -669,7 +669,7 @@ public sealed class PgCatalog
         for (var i = 0; i < ids.Count && written < PgSql.MaxColumnsPerSweep; i += PgSql.ColumnPageTables)
         {
             var page = ids.Skip(i).Take(PgSql.ColumnPageTables).Select(id => (uint)id).ToArray();
-            written += await WriteAsync(conn, PgSql.Columns, output, ct, new object[] { page }, null, date, db);
+            written += await WriteAsync(conn, PgSql.Columns, output, ct, new object[] { page }, date, db);
             TaskHeartbeat.Beat();
         }
         return (written, AtLimit(ids.Count, PgSql.MaxTablesPerDatabase));
@@ -737,23 +737,16 @@ public sealed class PgCatalog
     }
 
     private static Task<long> WriteAsync(NpgsqlConnection conn, string sql, RowWriter output, CancellationToken ct,
-        params (string Name, object? Value)[] extra) => WriteAsync(conn, sql, output, ct, Array.Empty<object>(), null, extra);
+        params (string Name, object? Value)[] extra) => WriteAsync(conn, sql, output, ct, Array.Empty<object>(), extra);
 
     /// <summary>
     /// Runs one statement and writes each row as JSON, then the <paramref name="extra"/> columns. An extra column with
     /// no value is the time now. Returns the rows written.
     /// </summary>
     private static async Task<long> WriteAsync(NpgsqlConnection conn, string sql, RowWriter output, CancellationToken ct, object[] parameters,
-        Func<string, string, string>? transform, params (string Name, object? Value)[] extra)
+        params (string Name, object? Value)[] extra)
     {
-        await using var cmd = new NpgsqlCommand(sql, conn);
-        foreach (var p in parameters)
-        {
-            // Npgsql sends no unsigned array untyped: the relation ids go as oid[].
-            cmd.Parameters.Add(p is uint[] oids
-                ? new NpgsqlParameter { Value = oids, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Oid }
-                : new NpgsqlParameter { Value = p });
-        }
+        await using var cmd = Command(conn, sql, parameters);
         await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
         var now = DateTime.UtcNow;
         long rows = 0;
@@ -764,11 +757,11 @@ public sealed class PgCatalog
             w.WriteStartObject();
             for (var i = 0; i < reader.FieldCount; i++)
             {
-                WriteValue(w, reader.GetName(i), reader.IsDBNull(i) ? null : reader.GetValue(i), transform);
+                WriteValue(w, reader.GetName(i), reader.IsDBNull(i) ? null : reader.GetValue(i));
             }
             foreach (var (name, value) in extra)
             {
-                WriteValue(w, name, value ?? now, null);
+                WriteValue(w, name, value ?? now);
             }
             w.WriteEndObject();
             sink.EndRow();
@@ -781,7 +774,56 @@ public sealed class PgCatalog
         return rows;
     }
 
-    internal static void WriteValue(Utf8JsonWriter w, string name, object? value, Func<string, string, string>? transform)
+    private static NpgsqlCommand Command(NpgsqlConnection conn, string sql, object[] parameters)
+    {
+        var cmd = new NpgsqlCommand(sql, conn);
+        foreach (var p in parameters)
+        {
+            // Npgsql sends no unsigned array untyped: the relation ids go as oid[].
+            cmd.Parameters.Add(p is uint[] oids
+                ? new NpgsqlParameter { Value = oids, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Oid }
+                : new NpgsqlParameter { Value = p });
+        }
+        return cmd;
+    }
+
+    /// <summary>
+    /// Writes each counted statement (<c>queryid</c>, <c>query</c>, <c>cut</c>) with its shape as its <c>query</c>. A text that
+    /// shows it is not one statement as PostgreSQL read it (<see cref="PgStatementShape.Read"/>) writes no row; a statement
+    /// whose text is gone keeps its row, with no text. Returns the rows written.
+    /// </summary>
+    internal static async Task<long> WriteShapesAsync(DbDataReader reader, RowWriter output, string instance, string date, CancellationToken ct)
+    {
+        long rows = 0;
+        var sink = output.Sink;
+        while (await reader.ReadAsync(ct))
+        {
+            var id = reader.GetInt64(0);
+            var text = reader.IsDBNull(1) ? null : reader.GetString(1);
+            var cut = !reader.IsDBNull(2) && reader.GetBoolean(2);
+            var shape = text == null ? null : PgStatementShape.Read(text, cut);
+            if (text != null && shape == null)
+            {
+                continue;
+            }
+            var w = sink.Writer;
+            w.WriteStartObject();
+            WriteValue(w, "queryid", id);
+            WriteValue(w, "query", shape);
+            WriteValue(w, "instance", instance);
+            WriteValue(w, "snapshot_date", date);
+            w.WriteEndObject();
+            sink.EndRow();
+            if (++rows % 1000 == 0)
+            {
+                await output.FlushAsync(ct);
+            }
+        }
+        await output.FlushAsync(ct);
+        return rows;
+    }
+
+    internal static void WriteValue(Utf8JsonWriter w, string name, object? value)
     {
         switch (value)
         {
@@ -789,7 +831,7 @@ public sealed class PgCatalog
                 w.WriteNull(name);
                 break;
             case string s:
-                w.WriteString(name, transform == null ? s : transform(name, s));
+                w.WriteString(name, s);
                 break;
             case bool b:
                 w.WriteBoolean(name, b);

@@ -255,7 +255,7 @@ public class AzureReplicasTests
 
         var rows = (await WindowAsync(source, "2026-01-15 17:05:00", "2026-01-15 17:10:00")).Where(r => S(r, "level") != "summary").ToList();
 
-        Assert.Contains(rows, r => S(r, "instance") == "orders" && S(r, "message") == "statement: CREATE TABLE on_primary (x int)" && S(r, "user") == "alice");
+        Assert.Contains(rows, r => S(r, "instance") == "orders" && S(r, "detail") == "CREATE TABLE on_primary (x int)" && S(r, "user") == "alice");
         var read = Assert.Single(rows, r => S(r, "instance") == "orders-r1" && S(r, "audit_class") == "READ");
         Assert.Equal(("bob", "reports"), (S(read, "user"), S(read, "application_name")));
         Assert.DoesNotContain(rows, r => S(r, "instance") == "orders-r1" && S(r, "user") == "alice");
@@ -282,7 +282,7 @@ public class AzureReplicasTests
             // The replica's own log, from when it was made.
             "2026-01-15 17:06:00 UTC-69691e78.500-LOG:  connection received: host=192.0.2.30 port=40100",
             "2026-01-15 17:06:00 UTC-69691e78.500-LOG:  connection authorized: user=bob database=postgres application_name=reports SSL enabled (protocol=TLSv1.3, cipher=TLS_AES_256_GCM_SHA384, bits=256)",
-            "2026-01-15 17:07:00 UTC-69691e78.500-LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT a,",
+            "2026-01-15 17:07:00 UTC-69691e78.500-LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT a, (x,",
             "\ty int)\",<not logged>",
             "2026-01-15 17:12:00 UTC-6969bbbb.20000-LOG:  restartpoint starting: time",
         });
@@ -291,8 +291,8 @@ public class AzureReplicasTests
 
         var rows = (await WindowAsync(source, "2026-01-15 17:05:00", "2026-01-15 17:10:00")).Where(r => S(r, "level") != "summary").ToList();
 
-        Assert.Single(rows, r => S(r, "message").StartsWith("statement: CREATE TABLE copied", StringComparison.Ordinal));
-        Assert.Equal("orders", S(rows.Single(r => S(r, "message").StartsWith("statement: CREATE TABLE copied", StringComparison.Ordinal)), "instance"));
+        Assert.Single(rows, r => S(r, "detail").StartsWith("CREATE TABLE copied", StringComparison.Ordinal));
+        Assert.Equal("orders", S(rows.Single(r => S(r, "detail").StartsWith("CREATE TABLE copied", StringComparison.Ordinal)), "instance"));
         Assert.DoesNotContain(rows, r => S(r, "instance") == "orders-r1" && S(r, "user") == "alice");
         var read = Assert.Single(rows, r => S(r, "instance") == "orders-r1" && S(r, "audit_class") == "READ");
         Assert.Equal("bob", S(read, "user"));

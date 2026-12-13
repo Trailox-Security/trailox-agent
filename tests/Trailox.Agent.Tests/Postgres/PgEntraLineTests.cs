@@ -204,7 +204,7 @@ public sealed class PgEntraLineTests : IDisposable
         var directory = new PgLogDirectory(_dir);
         var format = PgLineFormat.Of(prefix);
         var buffer = new ArrayBufferWriter<byte>();
-        var reader = new PgWindowReader("db1", Micros(from), Micros(to), true, new RowSink(buffer), prefix: format,
+        var reader = new PgWindowReader("db1", Micros(from), Micros(to), new RowSink(buffer), prefix: format,
             sessions: format.HasUser ? null : new PgSessionMap(format), lines: directory, azureFile: azureFile);
         await reader.ReadAsync(directory, CancellationToken.None);
         reader.WriteCounts();
@@ -347,7 +347,7 @@ public sealed class PgEntraLineTests : IDisposable
         async Task<List<JsonElement>> WindowAsync(string from, string to)
         {
             var buffer = new ArrayBufferWriter<byte>();
-            var reader = new PgWindowReader("db1", Micros(from), Micros(to), true, new RowSink(buffer), prefix: format, sessions: sessions,
+            var reader = new PgWindowReader("db1", Micros(from), Micros(to), new RowSink(buffer), prefix: format, sessions: sessions,
                 lines: directory, azureFile: true);
             await reader.ReadAsync(directory, CancellationToken.None);
             reader.WriteCounts();

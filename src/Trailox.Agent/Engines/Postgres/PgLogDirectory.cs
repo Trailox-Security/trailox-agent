@@ -141,7 +141,8 @@ public sealed class PgLogDirectory : IPgLogLines
     /// <summary>
     /// The last <paramref name="bytes"/> of a jsonlog or stderr file as lines, the first partial line left out, when
     /// they reach back before <paramref name="beforeMicros"/>; null otherwise (then the file is read from its start).
-    /// csvlog is never read so: a record can span lines, so a line start is not a record start.
+    /// csvlog is never read so: a record can span lines, so a line start is not a record start. Lines end at LF only, as
+    /// in <see cref="LinesFromAsync"/>: a bare CR is part of its line.
     /// </summary>
     public IReadOnlyList<string>? Tail(PgLogFile file, int bytes, long beforeMicros)
     {
@@ -152,11 +153,10 @@ public sealed class PgLogDirectory : IPgLogLines
         using var stream = Open(file);
         stream.Seek(-bytes, SeekOrigin.End);
         using var reader = new StreamReader(stream, Encoding.UTF8);
-        _ = reader.ReadLine();
-        var lines = new List<string>();
-        while (reader.ReadLine() is { } line)
+        var lines = reader.ReadToEnd().Split('\n').Skip(1).ToList();
+        if (lines is [.., ""])
         {
-            lines.Add(line);
+            lines.RemoveAt(lines.Count - 1);
         }
         var first = lines.Select(l => file.Format == PgLogFormat.Json ? JsonTime(l) : PgWindowReader.StderrTime(l))
             .FirstOrDefault(t => t != null);

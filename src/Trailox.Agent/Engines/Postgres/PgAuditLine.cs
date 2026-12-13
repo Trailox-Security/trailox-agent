@@ -23,7 +23,8 @@ public sealed record PgAuditLine(
 
     /// <summary>
     /// The line's fields, or null when the message is not a pgaudit line whose first seven fields can be read. A statement
-    /// that does not end (a text cut by its reader) is kept as far as it goes, and marked <see cref="Truncated"/>.
+    /// that does not end (a text cut by its reader) is kept as far as it goes, and marked <see cref="Truncated"/>; a quoted
+    /// statement that no comma follows ends at its closing quote, so the parameter field after it is never read.
     /// </summary>
     public static PgAuditLine? Parse(string message)
     {
@@ -60,11 +61,21 @@ public sealed record PgAuditLine(
         var truncated = statement == null;
         if (truncated)
         {
-            statement = message.Length > start && message[start] == '"'
-                ? message[(start + 1)..].Replace("\"\"", "\"", StringComparison.Ordinal)
-                : message[start..];
+            statement = message.Length > start && message[start] == '"' ? Quoted(message, start + 1) : message[start..];
         }
         return Read(fields, statement!, truncated);
+    }
+
+    /// <summary>A quoted field from just after its opening quote to its closing quote, or to the end of a cut text.</summary>
+    private static string Quoted(string s, int j)
+    {
+        var value = new StringBuilder();
+        while (j < s.Length && (s[j] != '"' || (j + 1 < s.Length && s[j + 1] == '"')))
+        {
+            value.Append(s[j]);
+            j += s[j] == '"' ? 2 : 1;
+        }
+        return value.ToString();
     }
 
     private static PgAuditLine? Read(List<string> fields, string statement, bool truncated) =>
