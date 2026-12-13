@@ -399,6 +399,8 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     server writes it;
   - at most every 15 minutes, the counters of `pg_stat_statements` without their text (`showtext := false`),
     on each server;
+  - from 1.29.0, when Trailox asks for them, the read counters of each table (`pg_stat_user_tables`, and
+    `pg_stat_user_indexes` per table), on each server and in each database: names and numbers, never a row;
   - daily: tables (sizes from the planner's `relpages`, never a size function), columns (1,000 tables per
     statement), roles and their memberships, grants, the logging settings of each server, and the statement
     texts of `pg_stat_statements`. From 1.24.0 each role also carries what Azure's Microsoft Entra label says of it

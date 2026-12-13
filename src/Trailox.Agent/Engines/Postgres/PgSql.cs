@@ -162,6 +162,49 @@ public static class PgSql
         """;
 
     /// <summary>
+    /// <c>pg_table_stats</c> (1.29.0): the counters of each table of the database the connection is in, as the server's
+    /// statistics hold them, and the table's size. No row of the table is read: <c>pg_stat_user_tables</c> shows every
+    /// table's counters to <c>pg_read_all_stats</c>, whatever the role may read. At most $1 tables, by their oid, so a list
+    /// cut at its limit leaves out the same tables each time.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><c>idx_tup_read</c> is summed over the table's indexes. An index-only scan reads rows through the index alone
+    ///   and leaves <c>seq_tup_read</c> and <c>idx_tup_fetch</c> as they were: only <c>idx_tup_read</c> counts it.</item>
+    /// <item>A partition names the root of its partition tree (<c>pg_partition_root</c>), and from PostgreSQL 14 the
+    ///   partitioned table itself is a row that names itself, with counters of 0: its reads are counted on its
+    ///   partitions. A table in no partition tree names none (<c>''</c>).</item>
+    /// <item><c>stats_reset</c> is the database's (<c>pg_stat_database</c>): resetting one table's counters moves it too,
+    ///   and PostgreSQL keeps no reset time per table. Null when the counters were never reset.</item>
+    /// <item>A materialized view is a row of its own; a view has none (its reads are counted on its tables). A temporary
+    ///   table belongs to one session and is left out.</item>
+    /// </list>
+    /// Measured on PostgreSQL 13 to 18 as a role with <c>pg_read_all_stats</c> and no grant on the tables.
+    /// </remarks>
+    public const string TableStats = """
+        SELECT s.relid::bigint AS relid, s.schemaname::text AS schema_name, s.relname::text AS table_name,
+               c.relkind::text AS kind, coalesce(rn.nspname::text, '') AS root_schema, coalesce(rc.relname::text, '') AS root_table,
+               coalesce(s.seq_scan, 0) AS seq_scan, coalesce(s.seq_tup_read, 0) AS seq_tup_read,
+               coalesce(s.idx_scan, 0) AS idx_scan, coalesce(s.idx_tup_fetch, 0) AS idx_tup_fetch,
+               coalesce(i.idx_tup_read, 0) AS idx_tup_read,
+               coalesce(s.n_tup_ins, 0) AS n_tup_ins, coalesce(s.n_tup_upd, 0) AS n_tup_upd, coalesce(s.n_tup_del, 0) AS n_tup_del,
+               coalesce(s.n_live_tup, 0) AS n_live_tup, c.reltuples::bigint AS row_estimate, d.stats_reset
+        FROM pg_stat_user_tables s
+        JOIN pg_class c ON c.oid = s.relid
+        LEFT JOIN (SELECT x.relid, sum(x.idx_tup_read)::bigint AS idx_tup_read FROM pg_stat_user_indexes x GROUP BY x.relid) i
+               ON i.relid = s.relid
+        LEFT JOIN pg_class rc ON rc.oid = pg_partition_root(s.relid)
+        LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+        LEFT JOIN pg_stat_database d ON d.datname = current_database()
+        WHERE s.schemaname::text NOT LIKE 'pg\_temp\_%'
+        ORDER BY s.relid
+        LIMIT $1
+        """;
+
+    /// <summary>The tables <see cref="TableStats"/> reads per database, each time.</summary>
+    public const int MaxTableStatsPerDatabase = 20_000;
+
+    /// <summary>
     /// The databases the catalog visits, less the platform's own ($1, <see cref="PgPlatform.Databases"/>): RDS's
     /// <c>rdsadmin</c>, which takes no connection, and on Azure <c>azure_sys</c> and <c>azure_maintenance</c>.
     /// </summary>

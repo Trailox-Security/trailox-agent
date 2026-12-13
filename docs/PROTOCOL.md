@@ -1086,6 +1086,7 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 |---|---|---|
 | `pg_log` | a shipped record or pgaudit group; and per instance one count row, `level` = `summary` | `instance`, `ts`, `pid`, `user`, `database`, `remote_host`, `remote_port`, `level`, `sql_state`, `application_name`, `session_id`, `message`, `detail`, `command`, `format`, `truncated`, and from 1.14.0 `audit_class`, `objects`, `event_count` |
 | `pg_stat_snapshot` | an entry of `pg_stat_statements`, per instance, taken when the task runs | `userid`, `user_name`, `dbid`, `database`, `queryid`, `toplevel`, `calls`, `rows`, `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `temp_blks_written`, `dealloc`, `stats_reset`, `instance`, `taken_at` |
+| `pg_table_stats` | from 1.29.0: a table's read counters, per server and database, taken when the task runs | `relid`, `schema_name`, `table_name`, `kind`, `root_schema`, `root_table`, `seq_scan`, `seq_tup_read`, `idx_scan`, `idx_tup_fetch`, `idx_tup_read`, `n_tup_ins`, `n_tup_upd`, `n_tup_del`, `n_live_tup`, `row_estimate`, `stats_reset`, `database`, `instance`, `taken_at` |
 | `catalog_tables` | a table or view, per database | `schema_name`, `table_name`, `kind`, `row_estimate`, `approx_bytes`, `owner`, `snapshot_date`, `database` |
 | `catalog_columns` | a column, per database | `schema_name`, `table_name`, `position`, `column_name`, `data_type`, `snapshot_date`, `database` |
 | `catalog_users` | a role | `role_name`, `rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls`, `rolconnlimit`, `rolvaliduntil`, `member_of`, from 1.24.0 `entra_type`, `entra_object_id`, `entra_admin`, `entra_mfa`, `entra_synced`, from 1.26.0 `admin_of`, `noinherit_of`, `noset_of`, then `snapshot_date` |
@@ -1129,9 +1130,21 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   1.9 (PostgreSQL 13) `toplevel`, `dealloc` and `stats_reset` are null, and before 1.8 `total_exec_time` is read
   from `total_time`. Without `pg_stat_statements` on any server the task fails as `not configured:` and is not
   listed among the agent's errors.
-- Servers: `pg_stat_snapshot`, `catalog_settings` and `catalog_statement_text` read every server listed. A server
-  the agent cannot sign in to (deleted, unreachable) is skipped and the others are read; the task fails only when
-  no server could be read. The probe's `instances` check names such a server.
+- `pg_table_stats` (from 1.29.0): the server's statistics of each table, never a row of it. `pg_stat_user_tables`,
+  with `idx_tup_read` summed over the table's indexes (`pg_stat_user_indexes`): an index-only read counts there only.
+  `row_estimate` is PostgreSQL's row estimate of the table (`reltuples`). Read in every database the role may
+  connect to, at most 500 per server, one connection at a time, and at most 20,000 tables per database, by oid. A
+  partition's `root_schema` and
+  `root_table` name the root of its partition tree; from PostgreSQL 14 the partitioned table is a row of its own,
+  with counters of 0, that names itself; a table in no partition tree names `''`. `stats_reset` is the database's
+  (`pg_stat_database`): PostgreSQL keeps no reset time per table, and resetting one table's counters moves the
+  database's. Temporary tables are left out. A database cut at its limit ends with a row whose `kind` is
+  `truncated`, every other column empty or 0 but `database`, `instance` and `taken_at`; a server with more than 500
+  databases, with one such row whose `database` is `''`. A database that refuses the connection is skipped; a server
+  none of whose databases could be read counts as one that cannot be signed in to (below).
+- Servers: `pg_stat_snapshot`, `pg_table_stats`, `catalog_settings` and `catalog_statement_text` read every server
+  listed. A server the agent cannot sign in to (deleted, unreachable) is skipped and the others are read; the task
+  fails only when no server could be read. The probe's `instances` check names such a server.
 - The catalog: `catalog_tables`, `catalog_columns`, `catalog_users` and `catalog_grants` are read on the first
   replica listed, on the primary while that replica cannot be reached, else on the primary; `catalog_settings`
   and `catalog_statement_text` on every server. `snapshot_date` is the task's start (UTC), one date for the whole
@@ -1141,8 +1154,8 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   reads `truncated`. Columns are read 1,000 tables per statement.
 - The platform's own (from 1.21.0): on Azure Database for PostgreSQL (`platform` `azure`), the role `azuresu` and the
   databases `azure_sys` and `azure_maintenance` run the service. `pg_stat_snapshot` and `catalog_statement_text` leave
-  out their entries, `catalog_users` the role, and the per-database streams the databases. `rdsadmin` is never
-  visited, on any platform.
+  out their entries, `catalog_users` the role, and the per-database streams and `pg_table_stats` the databases.
+  `rdsadmin` is never visited, on any platform.
 - Microsoft Entra roles (from 1.24.0): `catalog_users` reads the label Azure keeps on each Microsoft Entra role
   (`pg_catalog.pg_shseclabel`, readable by every role), matched on the role's oid and the class `pg_authid`, never on
   its name: provider `pgaadauth-int`, else `pgaadauth` for a role the first does not label. `entra_type` is `user`,

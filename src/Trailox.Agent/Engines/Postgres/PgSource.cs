@@ -243,6 +243,8 @@ public sealed class PgSource : IEngineSource
                 return await StreamedAsync((rows, token) => LogAsync(task, rows, token), ct);
             case Streams.PgStatSnapshot:
                 return await StreamedAsync((rows, token) => _catalog.SnapshotAsync(_instances, rows, token), ct);
+            case Streams.PgTableStats:
+                return await StreamedAsync((rows, token) => _catalog.TableStatsAsync(_instances, rows, token), ct);
             case Streams.CatalogSettings:
                 return await StreamedAsync((rows, token) => _catalog.SettingsAsync(_instances, rows, token), ct);
             case Streams.CatalogStatementText:

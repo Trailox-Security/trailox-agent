@@ -103,6 +103,10 @@ public static class ProtocolInfo
         public const string PgStatSnapshot = "pg_stat_snapshot";
         public const string CatalogStatementText = "catalog_statement_text";
 
+        // PostgreSQL (agent 1.29): each table's read counters (pg_stat_user_tables, and pg_stat_user_indexes summed per
+        // table), from every server and every database, when the task runs. Counters only, never a row.
+        public const string PgTableStats = "pg_table_stats";
+
         // PostgreSQL on Azure (agent 1.24, opt-in with options.entra_group_members: graph): the members of the Microsoft
         // Entra groups the server maps, from Microsoft Graph, daily.
         public const string CatalogEntraGroupMembers = "catalog_entra_group_members";
