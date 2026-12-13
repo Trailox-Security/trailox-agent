@@ -374,6 +374,117 @@ public sealed class PgCatalog
     }
 
     /// <summary>
+    /// <c>pg_table_stats</c> (1.29.0), from every server and every database the role may connect to, at most
+    /// <see cref="PgSql.MaxDatabases"/>: a replica counts only the reads made on it, and a table's counters live in its own
+    /// database. A database that refuses the connection, or whose statistics cannot be read, is skipped; a server none of
+    /// whose databases could be read fails as one that cannot be signed in to (<see cref="EachInstanceAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// A database whose tables reached <see cref="PgSql.MaxTableStatsPerDatabase"/> ends its rows with a <c>truncated</c>
+    /// row (<see cref="TableStatsTruncated"/>); a server with more databases than the limit, with one whose
+    /// <c>database</c> is <c>''</c>.
+    /// </remarks>
+    public async Task TableStatsAsync(IReadOnlyList<PgInstance> instances, RowWriter output, CancellationToken ct)
+    {
+        await EachInstanceAsync(instances, async instance =>
+        {
+            List<string> databases;
+            await using (var conn = await OpenAsync(instance.Host, _database, ct))
+            {
+                databases = await ListAsync(conn, PgSql.Databases, PgPlatform.Databases(Platform), ct);
+            }
+            string? firstProblem = null;
+            var read = 0;
+            foreach (var database in databases.Take(PgSql.MaxDatabases))
+            {
+                var problem = await TableStatsAsync(instance, database, output, ct);
+                if (problem == null)
+                {
+                    read++;
+                }
+                firstProblem ??= problem;
+                TaskHeartbeat.Beat();
+            }
+            if (databases.Count > PgSql.MaxDatabases)
+            {
+                TableStatsTruncated(output.Sink, instance.Id, "", DateTime.UtcNow);
+                await output.FlushAsync(ct);
+            }
+            if (read == 0 && firstProblem != null)
+            {
+                throw new SourceException(firstProblem);
+            }
+        });
+    }
+
+    /// <summary>The table counters of one database of one server; null when read, else why not.</summary>
+    private async Task<string?> TableStatsAsync(PgInstance instance, string database, RowWriter output, CancellationToken ct)
+    {
+        NpgsqlConnection conn;
+        try
+        {
+            conn = await OpenAsync(instance.Host, database, ct);
+        }
+        catch (SourceException ex) when (!ex.AuthenticationRejected)
+        {
+            return ex.Message;
+        }
+        await using (conn)
+        {
+            try
+            {
+                var rows = await WriteAsync(conn, PgSql.TableStats, output, ct, new object[] { PgSql.MaxTableStatsPerDatabase }, null,
+                    ("database", (object?)database), ("instance", (object?)instance.Id), ("taken_at", (object?)null));
+                if (AtLimit(rows, PgSql.MaxTableStatsPerDatabase))
+                {
+                    TableStatsTruncated(output.Sink, instance.Id, database, DateTime.UtcNow);
+                    await output.FlushAsync(ct);
+                }
+                return null;
+            }
+            catch (PostgresException ex)
+            {
+                return $"PostgreSQL {instance.Host}: database {database}: {ex.MessageText}";
+            }
+        }
+    }
+
+    /// <summary>The counters of a <c>pg_table_stats</c> row, in the order <see cref="PgSql.TableStats"/> reads them.</summary>
+    private static readonly string[] TableStatsCounters =
+    {
+        "seq_scan", "seq_tup_read", "idx_scan", "idx_tup_fetch", "idx_tup_read", "n_tup_ins", "n_tup_upd", "n_tup_del",
+        "n_live_tup", "row_estimate",
+    };
+
+    /// <summary>
+    /// The row that says <c>pg_table_stats</c> left tables out on a server: those of <paramref name="database"/> past
+    /// <see cref="PgSql.MaxTableStatsPerDatabase"/>, or, with <paramref name="database"/> <c>''</c>, the databases past
+    /// <see cref="PgSql.MaxDatabases"/>. Every column is sent, empty or 0, but <c>kind</c>, which reads <c>truncated</c>,
+    /// and the server, the database and the time. It is not a table.
+    /// </summary>
+    internal static void TableStatsTruncated(RowSink sink, string instance, string database, DateTime takenAt)
+    {
+        var w = sink.Writer;
+        w.WriteStartObject();
+        w.WriteNumber("relid"u8, 0);
+        w.WriteString("schema_name"u8, "");
+        w.WriteString("table_name"u8, "");
+        w.WriteString("kind"u8, TruncatedKind);
+        w.WriteString("root_schema"u8, "");
+        w.WriteString("root_table"u8, "");
+        foreach (var counter in TableStatsCounters)
+        {
+            w.WriteNumber(counter, 0);
+        }
+        w.WriteNull("stats_reset"u8);
+        w.WriteString("database"u8, database);
+        w.WriteString("instance"u8, instance);
+        RowSink.Time(w, "taken_at"u8, (DateTime.SpecifyKind(takenAt, DateTimeKind.Utc) - DateTime.UnixEpoch).Ticks / 10);
+        w.WriteEndObject();
+        sink.EndRow();
+    }
+
+    /// <summary>
     /// Reads every instance in turn. One that cannot be signed in to (deleted, unreachable) is skipped, so it does not cost
     /// the others their rows; the task fails, as the first of them did, only when no instance could be read.
     /// </summary>
