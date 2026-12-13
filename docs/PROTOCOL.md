@@ -1132,7 +1132,7 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   listed among the agent's errors.
 - `pg_table_stats` (from 1.29.0): the server's statistics of each table, never a row of it. `pg_stat_user_tables`,
   with `idx_tup_read` summed over the table's indexes (`pg_stat_user_indexes`): an index-only read counts there only.
-  `row_estimate` is the planner's `reltuples`. Read in every database the role may connect to, at most 500 per server,
+  `row_estimate` is PostgreSQL's row estimate of the table (`reltuples`). Read in every database the role may connect to, at most 500 per server,
   one connection at a time, and at most 20,000 tables per database, by oid. A partition's `root_schema` and
   `root_table` name the root of its partition tree; from PostgreSQL 14 the partitioned table is a row of its own,
   with counters of 0, that names itself; a table in no partition tree names `''`. `stats_reset` is the database's

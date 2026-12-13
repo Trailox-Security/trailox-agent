@@ -34,7 +34,7 @@ public class PgTableStatsTests
         var select = PgSql.TableStats[..PgSql.TableStats.IndexOf("FROM pg_stat_user_tables s", StringComparison.Ordinal)];
         var named = Regex.Matches(select, @"(?: AS |\bd\.)(\w+)").Select(m => m.Groups[1].Value).ToList();
         Assert.Equal(Columns[..17], named);
-        // Counters and the planner's estimate only: no size function (each takes a lock), no row of a table.
+        // Counters and PostgreSQL's row estimate only: no size function (each takes a lock), no row of a table.
         Assert.DoesNotMatch(@"pg_(total_)?relation_size|pg_table_size", PgSql.TableStats);
         Assert.Contains("FROM pg_stat_user_tables s", PgSql.TableStats);
         Assert.Contains("FROM pg_stat_user_indexes x GROUP BY x.relid", PgSql.TableStats);
