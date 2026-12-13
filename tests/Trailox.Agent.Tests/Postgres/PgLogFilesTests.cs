@@ -330,6 +330,23 @@ public class PgLogFilesTests : IDisposable
         Assert.True(counts.GetProperty("bytes").GetInt64() <= (1 << 20) + 1000);
     }
 
+    /// <summary>🔴 The read from a file's end splits lines at LF only, as the read from its start does: a bare CR stays in its line.</summary>
+    [Fact]
+    public void A_read_from_the_end_keeps_a_bare_carriage_return_in_its_line()
+    {
+        var lines = Enumerable.Range(0, 40).Select(i => $"2026-10-22 06:{i:00}:00 UTC:192.0.2.10(1):app@appdb:[1]:LOG:  statement: SELECT {i} -- note\rDROP TABLE t")
+            .ToArray();
+        Write("postgresql-2026-10-22_060000.log", Day.AddHours(7), lines);
+        var directory = new PgLogDirectory(_dir);
+
+        var tail = directory.Tail(directory.List().Single(), 1000, At(7, 0));
+
+        Assert.NotNull(tail);
+        Assert.NotEmpty(tail);
+        Assert.All(tail, l => Assert.StartsWith("2026-10-22 06:", l, StringComparison.Ordinal));
+        Assert.All(tail, l => Assert.EndsWith(" -- note\rDROP TABLE t", l, StringComparison.Ordinal));
+    }
+
     [Fact]
     public void A_missing_directory_says_where_to_mount_the_log()
     {

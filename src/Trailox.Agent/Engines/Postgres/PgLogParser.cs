@@ -66,6 +66,8 @@ public sealed class PrefixLogParser : PgLogParser
     private Part _part;
     private bool _started;
     private int _preamble;
+    private long? _lastTs;   // the time of the last line that started a record
+    private bool _detached;  // a line that is no record's came after it: no line joins a record up to the next one
 
     public PrefixLogParser(PgLineFormat format, long? fileStartMicros = null, bool azureFile = false)
     {
@@ -88,10 +90,12 @@ public sealed class PrefixLogParser : PgLogParser
         }
         if (_format.Match(line) is not { } f)
         {
-            Continue(line);
+            Continue(line, done);
             return;
         }
         var ts = f.TsMicros;
+        _lastTs = ts;
+        _detached = false;
         if (!_started)
         {
             _started = true;
@@ -175,6 +179,28 @@ public sealed class PrefixLogParser : PgLogParser
         }
     }
 
+    /// <summary>
+    /// A line that is no record's ends the record before it: no line after it joins that record. A line with text is
+    /// counted in the window of the last record's time.
+    /// </summary>
+    private void Detach(string line, List<PgLogRecord> done)
+    {
+        Flush(done);
+        _detached = true;
+        if (line.Length == 0)
+        {
+            return;
+        }
+        if (_lastTs is { } at)
+        {
+            done.Add(new PgLogRecord { TsMicros = at, UnreadLines = 1, Format = PgLogFormat.Stderr });
+        }
+        else
+        {
+            Malformed++;
+        }
+    }
+
     private void Attach(string level, string text)
     {
         switch (level)
@@ -197,15 +223,31 @@ public sealed class PrefixLogParser : PgLogParser
         }
     }
 
-    /// <summary>A line without the prefix continues the part before it; before the file's first record it is preamble.</summary>
-    private void Continue(string line)
+    /// <summary>
+    /// A line without the prefix. Before the file's first record it is preamble. After it, only a line that starts with a
+    /// TAB continues the part before it: PostgreSQL starts a record's further lines with one, and writes no empty line
+    /// inside a record. Any other line is no part of a record (another program's output, a line of a prefix the server no
+    /// longer writes): it ends the record before it, and it and every line up to the next record are counted and join
+    /// nothing (<see cref="Detach"/>). So is a TAB line that may be a record of its own (<see cref="PgLineFormat.Ambiguous"/>).
+    /// Azure's download writes a record on one line, so there no line continues one.
+    /// </summary>
+    private void Continue(string line, List<PgLogRecord> done)
     {
-        if (_current == null)
+        if (!_started)
         {
-            if (!_started && line.Length > 0)
+            if (line.Length > 0)
             {
                 _preamble++;
             }
+            return;
+        }
+        if (_azureFile || _detached || !line.StartsWith('\t') || _format.Ambiguous(line))
+        {
+            Detach(line, done);
+            return;
+        }
+        if (_current == null)
+        {
             return;
         }
         switch (_part)
@@ -271,6 +313,8 @@ public sealed class StderrLogParser : PgLogParser
     private Part _part;
     private bool _started;
     private int _preamble;
+    private long? _lastTs;   // the time of the last line that started a record
+    private bool _detached;  // a line that is no record's came after it: no line joins a record up to the next one
 
     /// <param name="fileStartMicros">The time in the file's name: where lines go that no record follows.</param>
     public StderrLogParser(long? fileStartMicros = null)
@@ -283,10 +327,12 @@ public sealed class StderrLogParser : PgLogParser
         var head = Head.Match(line);
         if (!head.Success)
         {
-            Continue(line);
+            Continue(line, done);
             return;
         }
         var headTs = PgTime.Micros(head.Groups[1].ValueSpan);
+        _lastTs = headTs;
+        _detached = false;
         if (!_started)
         {
             _started = true;
@@ -412,17 +458,34 @@ public sealed class StderrLogParser : PgLogParser
     }
 
     /// <summary>
-    /// A line without the prefix continues the part before it: a statement over several lines, a DETAIL's second line.
-    /// Before the file's first record it is preamble; after a record we cannot read, that record's own text.
+    /// A line without the prefix. Before the file's first record it is preamble. After it, only a line that starts with a
+    /// TAB continues the part before it (a statement over several lines, a DETAIL's second line), or is the text of a
+    /// record we cannot read: PostgreSQL starts a record's further lines with one, and writes no empty line inside a
+    /// record. Any other line is no part of a record: it ends the record before it, and it and every line up to the next
+    /// record are counted at that record's time and join nothing.
     /// </summary>
-    private void Continue(string line)
+    private void Continue(string line, List<PgLogRecord> done)
     {
-        if (_current == null)
+        if (!_started)
         {
-            if (!_started && line.Length > 0)
+            if (line.Length > 0)
             {
                 _preamble++;
             }
+            return;
+        }
+        if (_detached || !line.StartsWith('\t'))
+        {
+            Flush(done);
+            _detached = true;
+            if (line.Length > 0)
+            {
+                Unread(_lastTs, 1, preamble: false, done);
+            }
+            return;
+        }
+        if (_current == null)
+        {
             return;
         }
         switch (_part)

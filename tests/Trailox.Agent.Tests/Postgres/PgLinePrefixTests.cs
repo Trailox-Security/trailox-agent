@@ -205,7 +205,7 @@ public class PgLinePrefixTests
                      "\tConnection matched line 29",
                      "2026-01-15 10:57:18.002 UTC [11] ERROR:  boom",
                      "2026-01-15 10:57:18.002 UTC [11] STATEMENT:  SELECT",
-                     "  1",
+                     "\t  1",
                      "2026-01-15 10:57:18.003 UTC [12] DETAIL:  not the error's",
                  })
         {
@@ -215,7 +215,7 @@ public class PgLinePrefixTests
 
         Assert.Equal(3, records.Count);
         Assert.Equal("Role \"u\" does not exist.\n\tConnection matched line 29", records[0].Detail);
-        Assert.Equal(("boom", "", "SELECT\n  1"), (records[1].Message, records[1].Detail, records[1].Statement));
+        Assert.Equal(("boom", "", "SELECT\n\t  1"), (records[1].Message, records[1].Detail, records[1].Statement));
         Assert.Equal(("DETAIL", 12), (records[2].Level, records[2].Pid));   // another process's: a record of its own
     }
 }

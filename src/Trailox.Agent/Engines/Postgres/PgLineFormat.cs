@@ -176,12 +176,27 @@ public sealed class PgLineFormat
         _ => 24,
     });
 
-    /// <summary>The fields of a line that starts a record; null for any other line (a continuation, or another prefix).</summary>
+    /// <summary>
+    /// The fields of a line that starts a record; null for any other line (a continuation, or another prefix). PostgreSQL
+    /// starts a record's further lines with a TAB, so a line that starts with one starts no record, whatever a name at
+    /// the prefix's start (%u, %d, %a) would let it read as.
+    /// </summary>
     public Fields? Match(string line)
     {
+        if (line.StartsWith('\t'))
+        {
+            return null;
+        }
         var m = _head.Match(line.Length > HeadChars ? line[..HeadChars] : line);
         return m.Success ? new Fields(m, line) : null;
     }
+
+    /// <summary>
+    /// A line that starts with a TAB, yet reads as a record whose first name (%u, %d or %a at the prefix's start) starts
+    /// with one: a record's further line, or the record of a name that starts with a TAB (a refused client chooses its
+    /// user name). The reader cannot tell which.
+    /// </summary>
+    public bool Ambiguous(string line) => line.StartsWith('\t') && _head.IsMatch(line.Length > HeadChars ? line[..HeadChars] : line);
 
     /// <summary>The time of a line that starts a record; null for any other line, or one whose time cannot be read.</summary>
     public long? TimeOf(string line) => Match(line)?.TsMicros;

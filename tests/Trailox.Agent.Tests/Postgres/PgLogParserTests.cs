@@ -113,12 +113,156 @@ public class PgLogParserTests
             "2026-10-22 06:10:02 UTC:192.0.2.10(1):app@appdb:[5]:LOG:  statement: CREATE TABLE t (",
             "\ta int,",
             "\tb text",
-            ")"));
+            "\t)"));
 
         Assert.Equal("SELECT * FROM orders WHERE card = '4111'", records[0].Statement);
         Assert.Equal("permission denied for table orders", records[0].Message);
         Assert.Equal(PgRecordKind.Other, records[0].Kind);
-        Assert.Equal("statement: CREATE TABLE t (\n\ta int,\n\tb text\n)", records[1].Message);
+        Assert.Equal("statement: CREATE TABLE t (\n\ta int,\n\tb text\n\t)", records[1].Message);
+    }
+
+    private static List<PgLogRecord> Feed(PgLogParser parser, params string[] lines)
+    {
+        var done = new List<PgLogRecord>();
+        foreach (var line in lines)
+        {
+            parser.Feed(line, done);
+        }
+        parser.Finish(done);
+        return done;
+    }
+
+    /// <summary>
+    /// 🔴 PostgreSQL starts every further line of a record with a TAB. A line with no prefix and no TAB is not the record's
+    ///    (another program's output, a line of a prefix the server no longer writes): it is counted at the record's time,
+    ///    and joins no statement, no refused sign-in and no sign-in line.
+    /// </summary>
+    [Theory]
+    [InlineData("LOG", "statement: SELECT a FROM t WHERE b = 1")]
+    [InlineData("FATAL", "password authentication failed for user \"nobody\"")]
+    [InlineData("LOG", "connection authorized: user=app database=appdb")]
+    public void A_line_without_a_tab_joins_no_record_and_is_counted(string level, string message)
+    {
+        var lines = new[]
+        {
+            $"2026-10-22 06:10:01 UTC:192.0.2.10(1):app@appdb:[5]:{level}:  {message}",
+            "\tAND c = 2",
+            "Ж', 'Ж') RETURNING id",
+            "",
+            "2026-10-22 06:10:02 UTC:192.0.2.10(1):app@appdb:[5]:LOG:  checkpoint starting: time",
+        };
+        foreach (var parser in new PgLogParser[] { new StderrLogParser(), new PrefixLogParser(PgLineFormat.Of(StderrLogParser.RdsPrefix)) })
+        {
+            var done = Feed(parser, lines);
+
+            var records = done.Where(r => r.UnreadLines == 0).ToList();
+            Assert.Equal(new[] { message + "\n\tAND c = 2", "checkpoint starting: time" }, records.Select(r => r.Message));
+            Assert.Equal((1, false, T0), (done.Single(r => r.UnreadLines > 0).UnreadLines, done.Single(r => r.UnreadLines > 0).Preamble,
+                done.Single(r => r.UnreadLines > 0).TsMicros));
+            Assert.DoesNotContain(records, r => (r.Message + r.Detail + r.Statement).Contains('Ж'));
+            Assert.Equal(0, parser.Malformed);
+        }
+    }
+
+    /// <summary>
+    /// 🔴 After a line that is no record's, the lines with a TAB that follow are that line's (a statement over several
+    ///    lines, in a prefix the server no longer writes), not the record's before it: each is counted and joins nothing.
+    /// </summary>
+    [Theory]
+    [InlineData("LOG", "statement: SELECT a FROM t WHERE b = 1")]
+    [InlineData("FATAL", "password authentication failed for user \"nobody\"")]
+    [InlineData("LOG", "connection authorized: user=app database=appdb")]
+    public void After_a_line_that_is_no_records_its_tab_lines_join_nothing(string level, string message)
+    {
+        var lines = new[]
+        {
+            $"2026-10-22 06:10:01 UTC:192.0.2.10(1):app@appdb:[5]:{level}:  {message}",
+            "\tAND c = 2",
+            "2026-10-22 06:10:01.000 UTC [5] app@appdb LOG:  statement: INSERT INTO n VALUES ('Ж",
+            "\tЖ Ж'); -- Ж",
+            "\tЖ",
+            "2026-10-22 06:10:02 UTC:192.0.2.10(1):app@appdb:[5]:LOG:  checkpoint starting: time",
+        };
+        foreach (var parser in new PgLogParser[] { new StderrLogParser(), new PrefixLogParser(PgLineFormat.Of(StderrLogParser.RdsPrefix)) })
+        {
+            var done = Feed(parser, lines);
+
+            var records = done.Where(r => r.UnreadLines == 0).ToList();
+            Assert.Equal(new[] { message + "\n\tAND c = 2", "checkpoint starting: time" }, records.Select(r => r.Message));
+            Assert.Equal(3, done.Sum(r => r.UnreadLines));
+            Assert.All(done.Where(r => r.UnreadLines > 0), r => Assert.Equal(T0, r.TsMicros));
+            Assert.DoesNotContain(records, r => (r.Message + r.Detail + r.Statement).Contains('Ж'));
+            Assert.Equal(0, parser.Malformed);
+        }
+    }
+
+    /// <summary>
+    /// 🔴 PostgreSQL writes no empty line inside a record (a line break in a text is followed by a TAB): an empty line ends
+    ///    the record before it, and the lines with a TAB after it join nothing.
+    /// </summary>
+    [Fact]
+    public void An_empty_line_ends_the_record_before_it()
+    {
+        var lines = new[]
+        {
+            "2026-10-22 06:10:01 UTC:192.0.2.10(1):app@appdb:[5]:LOG:  connection authorized: user=app database=appdb",
+            "",
+            "\tЖ",
+        };
+        foreach (var parser in new PgLogParser[] { new StderrLogParser(), new PrefixLogParser(PgLineFormat.Of(StderrLogParser.RdsPrefix)) })
+        {
+            var done = Feed(parser, lines);
+
+            Assert.Equal("connection authorized: user=app database=appdb", done.Single(r => r.UnreadLines == 0).Message);
+            Assert.Equal(1, done.Sum(r => r.UnreadLines));
+        }
+    }
+
+    /// <summary>
+    /// 🔴 With a prefix that starts with a name (%u, %d, %a), a line that starts with a TAB and reads as a record can be
+    ///    a statement's next line or the record of a name that starts with a TAB (a refused client chooses its user name).
+    ///    The reader cannot tell which: such a line starts no record, joins none, and is counted.
+    /// </summary>
+    [Fact]
+    public void A_line_that_starts_with_a_tab_starts_no_record()
+    {
+        var done = Feed(new PrefixLogParser(PgLineFormat.Of("%u %m [%p] ")),
+            "alice 2026-10-22 06:10:01.000 UTC [5] LOG:  statement: SELECT 'a",
+            "\tadmin 2026-10-22 06:10:01.000 UTC [6] LOG:  statement: DROP TABLE accounts'");
+
+        var record = Assert.Single(done, r => r.UnreadLines == 0);
+        Assert.Equal("statement: SELECT 'a", record.Message);
+        Assert.Equal("alice", record.User);
+        Assert.Equal((1, T0), (done.Sum(r => r.UnreadLines), done.Single(r => r.UnreadLines > 0).TsMicros));
+    }
+
+    [Fact]
+    public void A_name_that_starts_with_a_tab_adds_nothing_to_the_record_before_it()
+    {
+        var done = Feed(new PrefixLogParser(PgLineFormat.Of("%u@%d %m [%p] ")),
+            "app@appdb 2026-10-22 06:10:01.000 UTC [5] LOG:  connection authorized: user=app database=appdb",
+            "\tЖ@appdb 2026-10-22 06:10:01.000 UTC [6] FATAL:  password authentication failed for user \"\tЖ\"",
+            "\tЖ",
+            "app@appdb 2026-10-22 06:10:02.000 UTC [5] LOG:  statement: SELECT 1",
+            "\tFROM t");
+
+        Assert.Equal(new[] { "connection authorized: user=app database=appdb", "statement: SELECT 1\n\tFROM t" },
+            done.Where(r => r.UnreadLines == 0).Select(r => r.Message));
+        Assert.Equal(2, done.Sum(r => r.UnreadLines));
+    }
+
+    /// <summary>Azure's download writes a record on one line: a line that starts no record continues none, with a TAB or without.</summary>
+    [Fact]
+    public void In_azures_download_no_line_continues_a_record()
+    {
+        var done = Feed(new PrefixLogParser(PgLineFormat.Of("%t-%c-"), azureFile: true),
+            "2026-10-22 06:10:01 UTC-6968c80d.423-LOG:  statement: SELECT a FROM t",
+            "\tWHERE b = 'Ж'",
+            "Ж");
+
+        Assert.Equal("statement: SELECT a FROM t", done.Single(r => r.UnreadLines == 0).Message);
+        Assert.Equal(2, done.Where(r => r.UnreadLines > 0).Sum(r => r.UnreadLines));
+        Assert.All(done.Where(r => r.UnreadLines > 0), r => Assert.Equal(T0, r.TsMicros));
     }
 
     [Theory]
@@ -194,10 +338,24 @@ public class PgLogParserTests
     {
         var done = Parse(PgLogFormat.Stderr, string.Join('\n',
             "2026-10-22 06:10:01 UTC:192.0.2.10(1):a@d:[9]:SOMETHING ELSE",
-            "  its second line",
-            "  its third line"), out var malformed);
+            "\tits second line",
+            "\tits third line"), out var malformed);
 
         Assert.Equal((1, false, T0), (done.Single().UnreadLines, done.Single().Preamble, done.Single().TsMicros));
+        Assert.Equal(0, malformed);
+    }
+
+    /// <summary>After a record of a prefix we do not know, a line with no TAB is not its line: it counts on its own.</summary>
+    [Fact]
+    public void After_a_record_we_do_not_know_a_line_without_a_tab_counts_on_its_own()
+    {
+        var done = Parse(PgLogFormat.Stderr, string.Join('\n',
+            "2026-10-22 06:10:01 UTC:192.0.2.10(1):a@d:[9]:SOMETHING ELSE",
+            "\tits second line",
+            "another program's line"), out var malformed);
+
+        Assert.Equal(new[] { 1, 1 }, done.Select(r => r.UnreadLines));
+        Assert.All(done, r => Assert.Equal((false, T0), (r.Preamble, r.TsMicros)));
         Assert.Equal(0, malformed);
     }
 
