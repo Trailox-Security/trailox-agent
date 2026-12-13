@@ -151,11 +151,12 @@ public static class PgSql
     private const string NotPlatformOwn = "WHERE coalesce(r.rolname, '') <> ALL($1::text[]) AND coalesce(d.datname, '') <> ALL($2::text[])";
 
     /// <summary>
-    /// The statement text, once a day, cut to 4,096 characters; the agent removes passwords before it ships it. The
-    /// platform's own roles and databases ($1, $2) are left out, as in <see cref="Snapshot"/>.
+    /// The statement text, once a day, cut to 4,096 characters, and whether it was cut; the agent ships the text's shape
+    /// only (<see cref="PgStatementShape"/>). The platform's own roles and databases ($1, $2) are left out, as in
+    /// <see cref="Snapshot"/>.
     /// </summary>
     public const string StatementText = """
-        SELECT queryid, left(query, 4096) AS query FROM pg_stat_statements(showtext := true)
+        SELECT queryid, left(query, 4096) AS query, length(query) > 4096 AS cut FROM pg_stat_statements(showtext := true)
         WHERE queryid IS NOT NULL
           AND userid NOT IN (SELECT oid FROM pg_roles WHERE rolname = ANY($1::text[]))
           AND dbid NOT IN (SELECT oid FROM pg_database WHERE datname = ANY($2::text[]))

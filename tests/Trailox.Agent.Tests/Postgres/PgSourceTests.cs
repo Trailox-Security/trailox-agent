@@ -104,7 +104,7 @@ public class PgSourceTests
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
-            PgCatalog.WriteValue(w, name, value, null);
+            PgCatalog.WriteValue(w, name, value);
             w.WriteEndObject();
         }
 
@@ -118,7 +118,7 @@ public class PgSourceTests
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
-            PgCatalog.WriteValue(w, "t", new DateTime(2026, 10, 22, 6, 10, 0, 250, DateTimeKind.Utc), null);
+            PgCatalog.WriteValue(w, "t", new DateTime(2026, 10, 22, 6, 10, 0, 250, DateTimeKind.Utc));
             w.WriteEndObject();
         }
 
@@ -170,7 +170,7 @@ public class PgSourceTests
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
-            PgCatalog.WriteValue(w, "rolvaliduntil", year == 9999 ? DateTime.MaxValue : year == 1 ? DateTime.MinValue : new DateTime(year, 1, 1), null);
+            PgCatalog.WriteValue(w, "rolvaliduntil", year == 9999 ? DateTime.MaxValue : year == 1 ? DateTime.MinValue : new DateTime(year, 1, 1));
             w.WriteEndObject();
         }
 
@@ -360,7 +360,7 @@ public class PgSourceTests
             for (var i = 0; i < 3; i++)
             {
                 rows.Sink.Writer.WriteStartObject();
-                PgCatalog.WriteValue(rows.Sink.Writer, "n", i, null);
+                PgCatalog.WriteValue(rows.Sink.Writer, "n", i);
                 rows.Sink.Writer.WriteEndObject();
                 rows.Sink.EndRow();
             }
