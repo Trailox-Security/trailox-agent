@@ -48,6 +48,9 @@ public class PgLogFilesTests : IDisposable
     [Theory]
     [InlineData("postgresql-Mon.log")]
     [InlineData("postgresql.log")]
+    // Digits of another script: PostgreSQL writes none, and they stopped the listing of the directory.
+    [InlineData("postgresql-٢٠٢٦-10-22_061000.log")]
+    [InlineData("postgresql_٢٠٢٦_10_22_06_10_00.log")]
     public void A_name_without_a_date_gives_no_start(string name)
     {
         Assert.Null(PgLogFileNames.StartMicros(name));

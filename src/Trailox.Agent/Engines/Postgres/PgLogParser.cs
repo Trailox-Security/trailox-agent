@@ -357,14 +357,16 @@ public sealed class StderrLogParser : PgLogParser
         }
         else
         {
-            // A prefix we do not know: the record cannot be classified, but it is not part of the one before. It counts
-            // in its own window; its continuation lines count with it.
-            Flush(done);
-            Unread(headTs, 1, preamble: false, done);
-            _part = Part.Ignored;
+            NotKnown(headTs, done);
             return;
         }
-        var pid = int.Parse(head.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
+        // A pid that is no int (more digits than one holds, digits of another script) is no process's: a user name the
+        // client chose put ":[digits]:" before the real pid.
+        if (!int.TryParse(head.Groups[3].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var pid))
+        {
+            NotKnown(headTs, done);
+            return;
+        }
 
         if (level is "DETAIL" or "HINT" or "CONTEXT" or "STATEMENT" or "QUERY" or "LOCATION" && _current != null && _current.Pid == pid)
         {
@@ -408,6 +410,17 @@ public sealed class StderrLogParser : PgLogParser
             Unread(ts, _preamble, preamble: true, done);
             _preamble = 0;
         }
+    }
+
+    /// <summary>
+    /// A record with a prefix we do not know: it cannot be classified, but it is not part of the one before. It counts in
+    /// its own window; its continuation lines count with it.
+    /// </summary>
+    private void NotKnown(long? ts, List<PgLogRecord> done)
+    {
+        Flush(done);
+        Unread(ts, 1, preamble: false, done);
+        _part = Part.Ignored;
     }
 
     /// <summary>

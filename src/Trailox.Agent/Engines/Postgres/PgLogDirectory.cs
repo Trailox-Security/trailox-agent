@@ -11,12 +11,13 @@ public sealed record PgLogFile(string Name, long? StartMicros, long LastWrittenM
 public static class PgLogFileNames
 {
     // postgresql-2026-10-22_061000.log/.csv/.json (PostgreSQL's default name), postgresql.log.2026-10-22-0610 and
-    // postgresql.log.2026-10-22-06 (RDS), postgresql.log.2026-10-22 (RDS, daily).
-    private static readonly Regex Time = new(@"(\d{4})-(\d{2})-(\d{2})(?:[_-](\d{2})(\d{2})?(\d{2})?)?(?=\.(?:log|csv|json)$|$)",
+    // postgresql.log.2026-10-22-06 (RDS), postgresql.log.2026-10-22 (RDS, daily). [0-9], not \d: \d takes the digits of
+    // every script, which int.Parse refuses, and PostgreSQL writes only ASCII ones.
+    private static readonly Regex Time = new(@"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[_-]([0-9]{2})([0-9]{2})?([0-9]{2})?)?(?=\.(?:log|csv|json)$|$)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // Azure Database for PostgreSQL's server log download: postgresql_2026_01_15_10_00_00.log.
-    private static readonly Regex AzureTime = new(@"(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})_(\d{2})(?=\.log$)",
+    private static readonly Regex AzureTime = new(@"([0-9]{4})_([0-9]{2})_([0-9]{2})_([0-9]{2})_([0-9]{2})_([0-9]{2})(?=\.log$)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>The time in the name, UTC, in microseconds; null for a name with no date (Red Hat's <c>postgresql-Mon.log</c>).</summary>
