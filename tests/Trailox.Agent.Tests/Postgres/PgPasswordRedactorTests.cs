@@ -75,6 +75,17 @@ public class PgPasswordRedactorTests
         Assert.Equal(expected, PgPasswordRedactor.Redact(sql));
     }
 
+    /// <summary>PostgreSQL ends a line at a carriage return too: a <c>--</c> comment ends there, and a string after it continues.</summary>
+    [Theory]
+    [InlineData("CREATE ROLE r -- c\rPASSWORD 'Zq9Tail'", "CREATE ROLE r -- c\rPASSWORD '<redacted>'")]
+    [InlineData("ALTER ROLE a PASSWORD 'abc'\r'Zq9Tail'", "ALTER ROLE a PASSWORD '<redacted>'\r'<redacted>'")]
+    [InlineData("ALTER ROLE a PASSWORD 'abc' -- c\r'Zq9Tail'", "ALTER ROLE a PASSWORD '<redacted>' -- c\r'<redacted>'")]
+    [InlineData("ALTER ROLE a PASSWORD 'abc'\r\n'Zq9Tail'", "ALTER ROLE a PASSWORD '<redacted>'\r\n'<redacted>'")]
+    public void A_carriage_return_ends_a_line_for_passwords_too(string sql, string expected)
+    {
+        Assert.Equal(expected, PgPasswordRedactor.Redact(sql));
+    }
+
     [Theory]
     [InlineData("CREATE SUBSCRIPTION s CONNECTION 'host=h password=ab''Zq9Tail dbname=d' PUBLICATION p",
         "CREATE SUBSCRIPTION s CONNECTION 'host=h password=<redacted> dbname=d' PUBLICATION p")]

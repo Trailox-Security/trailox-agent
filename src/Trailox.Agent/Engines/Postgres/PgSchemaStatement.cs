@@ -25,14 +25,11 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <item>🔴 A STRING WHOSE END IS IN DOUBT SENDS NO TEXT: a cut string, or a plain string that holds a backslash whose
 ///   two readings end at different quotes. What follows it can be another statement under one reading and a part of
 ///   the string under the other. The shape stops there for the same reason.</item>
-/// <item>🔴 WHERE THE LEXER AND POSTGRESQL CAN READ A TEXT DIFFERENTLY, NO TEXT. Three places, each outside a string, a
-///   quoted name and a comment's own text: a <c>--</c> comment with more text after a carriage return on its line
-///   (PostgreSQL ends the comment at a carriage return or a line feed, the lexer at the line feed, and the password
-///   remover reads with the lexer); white space that is not PostgreSQL's (a no-break space, a line separator); and a
-///   character outside ASCII that is no letter and no digit, which PostgreSQL reads as part of a name or of a
-///   dollar-quote tag. So an unquoted name with a combining mark (a decomposed accent, a vowel sign of an Indic script)
-///   or with a character outside the basic plane sends no text; a name of letters in any alphabet does. This guards the
-///   text only: the shape reads with the lexer and is not changed here.</item>
+/// <item>🔴 WHERE THE LEXER AND POSTGRESQL COULD READ A TEXT DIFFERENTLY, NO TEXT: a <c>--</c> comment with more text
+///   after a carriage return on its line, white space that is not PostgreSQL's, and a character outside ASCII read as
+///   no part of a name. The lexer reads all three as PostgreSQL does (a comment ends at a carriage return or a line
+///   feed, white space is PostgreSQL's six characters, every character outside ASCII is a name's or a dollar-quote
+///   tag's), so these checks are a second guard only.</item>
 /// <item>A schema statement keeps its own values as typed, a query's among them: <c>CREATE TABLE t AS SELECT ... WHERE
 ///   name = '...'</c> (its query can be a write in a <c>WITH</c>, or an <c>EXECUTE</c> with its arguments), a view's or
 ///   a rule's definition, a column's default. Passwords are still removed (<see cref="PgPasswordRedactor"/>).</item>

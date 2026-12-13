@@ -155,19 +155,26 @@ public class PgSchemaStatementTests
 
     /// <summary>
     /// 🔴 PostgreSQL ends a <c>--</c> comment at a carriage return as at a line feed, so in a text whose lines end with a
-    ///    carriage return alone, what follows the comment is read and run. The lexer here ends the comment at a line feed
-    ///    only: to it the INSERT is a part of the comment. Such a text sends no text at all, also when a schema statement
-    ///    follows: the password remover reads the same comment, and would leave a password in it as typed.
+    ///    carriage return alone, what follows the comment is read and run; the lexer reads it so too. An INSERT there
+    ///    is no schema statement.
     /// </summary>
     [Theory]
     [InlineData("CREATE TABLE t (a int); -- seed\rINSERT INTO t VALUES ('typed-value-7')")]
     [InlineData("CREATE TABLE t (a int -- key\r, b text); INSERT INTO t VALUES (1, 'typed-value-7')")]
     [InlineData("ALTER TABLE t ADD c int;\r-- seed\rINSERT INTO t VALUES ('typed-value-7');\r")]
-    [InlineData("CREATE TABLE t (a int);\r-- index\rCREATE INDEX i ON t (a);\r")]
-    [InlineData("-- new owner\rALTER ROLE etl PASSWORD 'S3cret'")]
     public void A_line_comment_with_more_text_after_a_carriage_return_is_no_schema_statement(string sql)
     {
         Assert.False(PgSchemaStatement.Is(sql));
+    }
+
+    /// <summary>After a <c>--</c> comment that a carriage return ends, a schema statement is read, and its password removed.</summary>
+    [Theory]
+    [InlineData("CREATE TABLE t (a int);\r-- index\rCREATE INDEX i ON t (a);\r")]
+    [InlineData("-- new owner\rALTER ROLE etl PASSWORD 'S3cret'")]
+    public void After_a_line_comment_that_a_carriage_return_ends_a_schema_statement_is_read(string sql)
+    {
+        Assert.True(PgSchemaStatement.Is(sql));
+        Assert.DoesNotContain("S3cret", PgPasswordRedactor.Redact(sql), StringComparison.Ordinal);
     }
 
     /// <summary>A carriage return that ends no <c>--</c> comment early: before a line feed, at the comment's end, or outside one.</summary>
@@ -196,10 +203,7 @@ public class PgSchemaStatementTests
     [InlineData("CREATE TABLE x\u00A0$$ (a int); INSERT INTO t VALUES ('typed-value-7'); CREATE TABLE y\u00A0$$ (a int)")]
     [InlineData("CREATE TABLE t (a text DEFAULT $e\u0301$($e\u0301$); INSERT INTO t VALUES ('typed-value-7') --)")]
     [InlineData("CREATE TABLE t (a text DEFAULT $\uD840\uDC00$($\uD840\uDC00$); INSERT INTO t VALUES ('typed-value-7') --)")]
-    [InlineData("CREATE TABLE t\u2028(a int)")]
     [InlineData("CREATE\u00A0TABLE t (a int)")]
-    [InlineData("CREATE TABLE t\u0085(a int)")]
-    [InlineData("CREATE TABLE t\u3000(a int)")]
     public void A_character_that_PostgreSQL_reads_as_part_of_a_name_and_the_lexer_does_not_is_no_schema_statement(string sql)
     {
         Assert.False(PgSchemaStatement.Is(sql));
@@ -221,17 +225,20 @@ public class PgSchemaStatementTests
     }
 
     /// <summary>
-    /// The price of the rule above: a combining mark (an accent typed apart from its letter, a vowel sign of an Indic
-    /// script) or a character outside the basic plane is no letter for the lexer, so a name that holds one sends no text
-    /// unless it is quoted.
+    /// Every character outside ASCII is a name's, as for PostgreSQL: a combining mark (an accent typed apart from its
+    /// letter, a vowel sign of an Indic script), a character outside the basic plane, and a no-break or line separator
+    /// glued to a name.
     /// </summary>
     [Theory]
     [InlineData("CREATE TABLE cafe\u0301 (a int)")]
     [InlineData("CREATE TABLE नाम (a int)")]
     [InlineData("CREATE TABLE \uD840\uDC00 (a int)")]
-    public void An_unquoted_name_with_a_combining_mark_or_a_character_outside_the_basic_plane_is_no_schema_statement(string sql)
+    [InlineData("CREATE TABLE t\u2028(a int)")]
+    [InlineData("CREATE TABLE t\u0085(a int)")]
+    [InlineData("CREATE TABLE t\u3000(a int)")]
+    public void An_unquoted_name_with_any_character_outside_ASCII_is_a_name(string sql)
     {
-        Assert.False(PgSchemaStatement.Is(sql));
+        Assert.True(PgSchemaStatement.Is(sql));
     }
 
     /// <summary>
