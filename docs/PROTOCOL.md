@@ -963,9 +963,12 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   (a 403 `AuthorizationFailure`). Each line of a blob is one JSON record, `{"time": ..., "resourceId": ...,
   "category": ..., "properties": {"message": ..., ...}}`. A record whose `resourceId` is not the server's (compared
   without case), or whose `category` is not `PostgreSQLLogs`, is left alone; one of the server's with no `time`, no
-  `properties` or no `message` counts in `unreadable`. A line longer than 16 MB is never held: it is passed over to
-  its newline and counts in `unreadable`, whichever server's it is (Log Analytics leaves out a record past about
-  64 KB). Each record is made the download's line as a Log Analytics row
+  `properties` or no `message`, and a line that is not a record, count in `unreadable`. A line longer than 16 MB is
+  never held: it is passed over to its newline and counts so too, unless its first 4 KB name another server or
+  category (Log Analytics leaves out a record past about 64 KB). Each counts once, with its size in the blob in
+  `log_bytes`, in the window of its time: its own `time` (from its start, for one passed over), else the time of the
+  record before it in the blob, else the blob's hour. The window before, which reads 5 s past its end, and a
+  look-back that reads it again do not count it. Each record is made the download's line as a Log Analytics row
   is: its `properties.message` as JSON string content, then `detail`, `detail_log`, `context` and `statement` as
   `","detail": "...` and so on (measured: the same 5 hours read from the blobs and from Log Analytics held the same
   5,976 records). A record is filed in the blob of its own hour, by its own time to the millisecond. Records come in

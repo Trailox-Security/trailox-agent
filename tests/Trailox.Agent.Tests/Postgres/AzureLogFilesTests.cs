@@ -262,7 +262,7 @@ public class AzureLogFilesTests
         var read = await TextsAsync(reader, "2026-01-15 10:52:00", "2026-01-15 11:00:00");
 
         Assert.Equal(expected, read);
-        Assert.Equal(1, reader.Stats.OverlongIn(Micros("2026-01-15 10:52:00"), Micros("2026-01-15 11:00:00")).Lines);
+        Assert.Equal(1, reader.Stats.PassedOverIn(Micros("2026-01-15 10:52:00"), Micros("2026-01-15 11:00:00")).Lines);
     }
 
     /// <summary>
@@ -299,9 +299,9 @@ public class AzureLogFilesTests
 
         const long Minute = 60_000_000;
         var start = Micros(window);
-        Assert.Equal((1, bytes), reader.Stats.OverlongIn(start, start + Minute));
-        Assert.Equal((0, 0L), reader.Stats.OverlongIn(start - Minute, start));
-        Assert.Equal((0, 0L), reader.Stats.OverlongIn(start + Minute, start + 2 * Minute));
+        Assert.Equal((1, bytes), reader.Stats.PassedOverIn(start, start + Minute));
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(start - Minute, start));
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(start + Minute, start + 2 * Minute));
     }
 
     /// <summary>
@@ -317,7 +317,7 @@ public class AzureLogFilesTests
         var read = await TextsAsync(reader, "2026-01-15 10:00:00", "2026-01-15 11:00:00", _ => null);
 
         Assert.Equal(new[] { exact, last }, read);
-        Assert.Equal((2, 66L + 201), reader.Stats.OverlongIn(long.MinValue, long.MaxValue));
+        Assert.Equal((2, 66L + 201), reader.Stats.PassedOverIn(long.MinValue, long.MaxValue));
     }
 
     [Theory]
@@ -376,7 +376,7 @@ public class AzureLogFilesTests
 
             var at = $"case {n}: ranges of {chunkBytes}, longest kept {maxLineBytes}";
             Assert.True(kept.SequenceEqual(read), at);
-            Assert.True(lines.Count - kept.Count == reader.Stats.OverlongIn(long.MinValue, long.MaxValue).Lines, at);
+            Assert.True(lines.Count - kept.Count == reader.Stats.PassedOverIn(long.MinValue, long.MaxValue).Lines, at);
         }
     }
 

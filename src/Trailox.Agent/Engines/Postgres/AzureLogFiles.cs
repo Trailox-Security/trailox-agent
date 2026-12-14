@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
@@ -246,7 +245,7 @@ public sealed class ArmAzureLogFiles : IAzureLogFiles
 public sealed class AzureReadStats
 {
     private readonly HashSet<string> _files = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string File, long Offset), (long? At, long Bytes)> _overlong = new();
+    private readonly Dictionary<(string File, long Offset), (long? At, long Bytes)> _passedOver = new();
 
     /// <summary>The files read, each once however often a look-back went back to it.</summary>
     public int Files => _files.Count;
@@ -260,17 +259,21 @@ public sealed class AzureReadStats
     /// <summary>Rows the source could not make a line of (a Log Analytics row with no message); counted as unreadable.</summary>
     public int Unreadable { get; internal set; }
 
-    /// <summary>A line passed over as longer than the longest kept: where it starts in its file, its time, and its size.</summary>
-    internal void Overlong(string file, long offset, long? atMicros, long bytes) => _overlong.TryAdd((file, offset), (atMicros, bytes));
+    /// <summary>
+    /// A line or record passed over, never made a line: longer than the longest kept, or (a storage account's) one the
+    /// reader cannot read. Where it starts in its file or blob, the time it counts at, and its size.
+    /// </summary>
+    internal void PassedOver(string file, long offset, long? atMicros, long bytes) => _passedOver.TryAdd((file, offset), (atMicros, bytes));
 
     /// <summary>
-    /// The lines passed over as longer than <see cref="AzureLogReader.MaxLineBytes"/> whose time is in the window, or
-    /// that have none, and their size: each once, however often a look-back read it again. They count as unreadable
-    /// in the window of their time, as the parser counts a line it cannot read, and in its <c>log_bytes</c>.
+    /// The lines and records passed over (<see cref="AzureLogReader.MaxLineBytes"/>, <see cref="AzureStorageLogReader"/>)
+    /// whose time is in the window, or that have none, and their size: each once, however often a look-back or the
+    /// stop margin read it again. They count as unreadable in the window of their time, as the parser counts a line it
+    /// cannot read, and in its <c>log_bytes</c>.
     /// </summary>
-    public (int Lines, long Bytes) OverlongIn(long fromMicros, long toMicros)
+    public (int Lines, long Bytes) PassedOverIn(long fromMicros, long toMicros)
     {
-        var lines = _overlong.Values.Where(l => l.At is not { } t || (t >= fromMicros && t < toMicros)).ToList();
+        var lines = _passedOver.Values.Where(l => l.At is not { } t || (t >= fromMicros && t < toMicros)).ToList();
         return (lines.Count, lines.Sum(l => l.Bytes));
     }
 }
@@ -287,7 +290,7 @@ public sealed class AzureLogReader : IAzureLog
 
     /// <summary>
     /// The longest line read. Azure's download writes a record on one line, its statement too, however long; a longer
-    /// line is passed over to its newline, never held whole, and counted unreadable (<see cref="AzureReadStats.OverlongIn"/>).
+    /// line is passed over to its newline, never held whole, and counted unreadable (<see cref="AzureReadStats.PassedOverIn"/>).
     /// </summary>
     public const int MaxLineBytes = 16 << 20;
 
@@ -378,18 +381,19 @@ public sealed class AzureLogReader : IAzureLog
             Stats.Read(file.Name);
             var offset = (file.StartMicros ?? long.MinValue) < fromMicros ? await OffsetOfAsync(file, fromMicros - margin, timeOf, ct) : 0;
             long? last = null;
-            await foreach (var line in LinesFromAsync(file, offset, ct))
+            await foreach (var line in RangedLines.ReadAsync((o, n, c) => ReadAsync(file, o, n, c), offset, _chunkBytes, _maxLineBytes, HeadBytes, ct))
             {
-                var at = timeOf(line.Text);
+                var text = Encoding.UTF8.GetString(line.Bytes.Span);
+                var at = timeOf(text);
                 if (line.Overlong)
                 {
                     // Only its start was kept. It counts in the window of its own time, else of the line before it,
                     // else (no line before it read) of the file's hour: never in every window that reads it.
-                    Stats.Overlong(file.Name, line.Offset, at ?? last ?? file.StartMicros, line.Bytes + 1);
+                    Stats.PassedOver(file.Name, line.Offset, at ?? last ?? file.StartMicros, line.Size + 1);
                 }
                 else
                 {
-                    yield return new PgFileLine(file.Name, line.Text);
+                    yield return new PgFileLine(file.Name, text);
                 }
                 if (at is { } t)
                 {
@@ -422,103 +426,6 @@ public sealed class AzureLogReader : IAzureLog
             }
         }
         return lo;
-    }
-
-    /// <summary>
-    /// A line of a file, or (<paramref name="Overlong"/>) the start of one passed over: <paramref name="Offset"/> is
-    /// where it starts, and <paramref name="Bytes"/> its size, without its newline.
-    /// </summary>
-    private readonly record struct FileLine(string Text, long Offset, long Bytes, bool Overlong);
-
-    /// <summary>
-    /// The file's lines from <paramref name="offset"/>, in ranges; past 0, the first (partial) line is left out. A line
-    /// longer than a range is carried across ranges in one growing buffer, and only each new range is searched for its
-    /// newline, so a long line costs its length, not its length times its ranges. One past the longest kept is passed
-    /// over to its newline as it comes: only its start is given, as <see cref="FileLine.Overlong"/>.
-    /// </summary>
-    private async IAsyncEnumerable<FileLine> LinesFromAsync(AzureLogFile file, long offset, [EnumeratorCancellation] CancellationToken ct)
-    {
-        var carried = new ArrayBufferWriter<byte>();
-        string? passed = null;   // the start of a line past the longest kept, while the rest of it is passed over
-        var lineStart = offset;
-        var skip = offset > 0;
-        while (true)
-        {
-            var chunk = await ReadAsync(file, offset, _chunkBytes, ct);
-            var chunkStart = offset;
-            offset += chunk.Length;
-            var start = 0;
-            for (var nl = Array.IndexOf(chunk, (byte)'\n'); nl >= 0; nl = Array.IndexOf(chunk, (byte)'\n', start))
-            {
-                if (!skip)
-                {
-                    yield return Ended(carried, passed, chunk.AsMemory(start, nl - start), lineStart, chunkStart + nl);
-                }
-                skip = false;
-                passed = null;
-                carried.ResetWrittenCount();
-                start = nl + 1;
-                lineStart = chunkStart + start;
-            }
-            var rest = chunk.AsMemory(start);
-            if (skip || passed != null || rest.IsEmpty)
-            {
-                // The partial first line, or a line past the longest kept: nothing more of it is kept.
-            }
-            else if (carried.WrittenCount + rest.Length > _maxLineBytes)
-            {
-                passed = Head(carried, rest);
-                carried.ResetWrittenCount();
-            }
-            else
-            {
-                carried.Write(rest.Span);
-            }
-            if (chunk.Length < _chunkBytes)
-            {
-                // The end of the file: Azure writes whole lines, so what is left is the last one.
-                if (!skip && (passed != null || carried.WrittenCount > 0))
-                {
-                    yield return Ended(carried, passed, ReadOnlyMemory<byte>.Empty, lineStart, offset);
-                }
-                yield break;
-            }
-        }
-    }
-
-    /// <summary>
-    /// The line from <paramref name="lineStart"/> to <paramref name="end"/> that is what was carried and then
-    /// <paramref name="tail"/>: whole, or only its start when it is past the longest kept (already, as
-    /// <paramref name="passed"/>, or with <paramref name="tail"/>).
-    /// </summary>
-    private FileLine Ended(ArrayBufferWriter<byte> carried, string? passed, ReadOnlyMemory<byte> tail, long lineStart, long end) =>
-        passed != null || carried.WrittenCount + tail.Length > _maxLineBytes
-            ? new FileLine(passed ?? Head(carried, tail), lineStart, end - lineStart, Overlong: true)
-            : new FileLine(Whole(carried, tail), lineStart, end - lineStart, Overlong: false);
-
-    /// <summary>The line that is what was carried and then <paramref name="tail"/>.</summary>
-    private static string Whole(ArrayBufferWriter<byte> carried, ReadOnlyMemory<byte> tail)
-    {
-        if (carried.WrittenCount == 0)
-        {
-            return Encoding.UTF8.GetString(tail.Span);
-        }
-        if (!tail.IsEmpty)
-        {
-            // Not an empty write: on a full buffer it would double it.
-            carried.Write(tail.Span);
-        }
-        return Encoding.UTF8.GetString(carried.WrittenSpan);
-    }
-
-    /// <summary>The start, up to <see cref="HeadBytes"/>, of the line that is what was carried and then <paramref name="next"/>.</summary>
-    private static string Head(ArrayBufferWriter<byte> carried, ReadOnlyMemory<byte> next)
-    {
-        var head = new byte[Math.Min(HeadBytes, carried.WrittenCount + next.Length)];
-        var fromCarried = Math.Min(head.Length, carried.WrittenCount);
-        carried.WrittenSpan[..fromCarried].CopyTo(head);
-        next.Span[..(head.Length - fromCarried)].CopyTo(head.AsSpan(fromCarried));
-        return Encoding.UTF8.GetString(head);
     }
 
     private async Task<byte[]> ReadAsync(AzureLogFile file, long offset, int count, CancellationToken ct)

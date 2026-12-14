@@ -1,10 +1,13 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Azure.Core;
 using Trailox.Agent.Config;
 using Trailox.Agent.Engines;
+using Trailox.Agent.Engines.MongoDb;
 using Trailox.Agent.Engines.Postgres;
 using Trailox.Agent.Protocol;
 
@@ -366,7 +369,7 @@ public class AzureStorageLogsTests
         var lines = await LinesAsync(reader, "2026-01-15 15:33:00", "2026-01-15 15:35:00");
 
         Assert.Equal(expected, lines);
-        Assert.Equal(0, reader.Stats.Unreadable);
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(long.MinValue, long.MaxValue));
     }
 
     /// <summary>
@@ -386,7 +389,7 @@ public class AzureStorageLogsTests
         var lines = await LinesAsync(reader, "2026-01-15 15:33:00", "2026-01-15 15:35:00");
 
         Assert.Equal(expected, lines);
-        Assert.Equal(1, reader.Stats.Unreadable);
+        Assert.Equal(1, reader.Stats.PassedOverIn(Micros("2026-01-15 15:33:00"), Micros("2026-01-15 15:35:00")).Lines);
     }
 
     /// <summary>The first record after a time passes over a record past the longest kept, to the next one.</summary>
@@ -418,8 +421,150 @@ public class AzureStorageLogsTests
         var lines = await LinesAsync(reader, "2026-01-15 15:33:00", "2026-01-15 15:35:00");
 
         Assert.Equal(expected, lines);
-        Assert.Equal(1, reader.Stats.Unreadable);
+        Assert.Equal(1, reader.Stats.PassedOverIn(Micros("2026-01-15 15:33:00"), Micros("2026-01-15 15:35:00")).Lines);
     }
+
+    /// <summary>
+    /// The server's record that cannot be made a line, as each kind is written to a blob: <paramref name="what"/>, from
+    /// <paramref name="row"/>, at <paramref name="atUtc"/> where it has a time of its own.
+    /// </summary>
+    private static string UnreadableRecord(string what, AzureLogRow row, string atUtc)
+    {
+        var at = row with { Ticks = At(atUtc).Ticks };
+        switch (what)
+        {
+            case "no text":
+                return AzureRecords.Record(at with { Message = "" }, Id);
+            case "past the longest kept":
+                return AzureRecords.Record(at with { Message = at.Message + new string('x', 20_000) }, Id);
+            case "no time":
+                var record = JsonNode.Parse(AzureRecords.Record(row, Id))!.AsObject();
+                record.Remove("time");
+                return record.ToJsonString();
+            default:
+                return "not a record";
+        }
+    }
+
+    /// <summary>
+    /// The traffic fixture's blob with a record after its records up to <paramref name="afterUtc"/>'s second: the one
+    /// <paramref name="record"/> makes from the record that follows it.
+    /// </summary>
+    private static FakeBlobs WithRecord(Func<AzureLogRow, string> record, string afterUtc)
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        var next = rows.ToList().FindIndex(r => r.Micros >= Micros(afterUtc) + 1_000_000);
+        var blobs = BlobsOf(rows.Take(next));
+        blobs.Append(AzureStorageNames.HourName(Prefix, Micros("2026-01-15 15:00:00")), record(rows[next]) + "\n");
+        return BlobsOf(rows.Skip(next), into: blobs);
+    }
+
+    /// <summary>
+    /// 🔴 A record that cannot be made a line counts in the count row's <c>unreadable</c> once, with its size in
+    ///    <c>log_bytes</c>, in the window of its time: not also in the window before, which reads 5 s past its end, nor
+    ///    in the window after, whose look-back for a session's sign-in reads it again. One with no time of its own takes
+    ///    the time of the record before it.
+    /// </summary>
+    [Theory]
+    [InlineData("no text", "2026-01-15 15:30:58")]
+    [InlineData("past the longest kept", "2026-01-15 15:30:58")]
+    [InlineData("no time", "2026-01-15 15:31:06")]
+    [InlineData("not a record", "2026-01-15 15:31:06")]
+    public async Task An_unreadable_record_counts_once_in_the_window_of_its_time(string what, string after)
+    {
+        var line = "";
+        var blobs = WithRecord(r => line = UnreadableRecord(what, r, "2026-01-15 15:31:02"), after);
+        long size = Encoding.UTF8.GetByteCount(line) + 1;
+        var added = new List<(string Window, long Unreadable, long LogBytes)>();
+
+        foreach (var (from, to) in new[]
+                 {
+                     ("2026-01-15 15:30:00", "2026-01-15 15:31:00"),
+                     ("2026-01-15 15:31:00", "2026-01-15 15:32:00"),
+                     ("2026-01-15 15:32:00", "2026-01-15 15:33:00"),
+                 })
+        {
+            var expected = await WindowRowsAsync(BlobsOf(AzureRecords.FixtureRows("traffic")), from, to);
+            var rows = await WindowRowsAsync(blobs, from, to);
+
+            Assert.Equal(Shipped(expected), Shipped(rows));
+            added.Add((from[11..], Count(rows, "unreadable") - Count(expected, "unreadable"), Count(rows, "log_bytes") - Count(expected, "log_bytes")));
+        }
+
+        Assert.Equal(new[] { ("15:30:00", 0L, 0L), ("15:31:00", 1L, size), ("15:32:00", 0L, 0L) }, added);
+        Assert.True(Count(await WindowRowsAsync(blobs, "2026-01-15 15:32:00", "2026-01-15 15:33:00"), "look_backs") > 0);
+
+        static async Task<List<JsonElement>> WindowRowsAsync(FakeBlobs blobs, string from, string to)
+        {
+            var format = PgLineFormat.Of(PgSource.AzureDefaultPrefix);
+            // Ranges of 2 KB, so a window begins a few records before its start and a look-back reaches further back.
+            var log = Reader(blobs, probeBytes: 2048, chunkBytes: 2048, maxRecordBytes: 16_384);
+            var buffer = new ArrayBufferWriter<byte>();
+            var window = new PgWindowReader("orders", Micros(from), Micros(to), new RowSink(buffer), prefix: format,
+                sessions: new PgSessionMap(format), lines: log, azureFile: true);
+            await window.ReadAsync(log, CancellationToken.None);
+            window.WriteCounts();
+            return Encoding.UTF8.GetString(buffer.WrittenSpan).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => JsonDocument.Parse(l).RootElement.Clone()).ToList();
+        }
+
+        static List<string> Shipped(List<JsonElement> rows) => rows.Where(r => S(r, "level") != "summary").Select(r => r.GetRawText()).ToList();
+
+        static long Count(List<JsonElement> rows, string name) =>
+            JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement.GetProperty(name).GetInt64();
+    }
+
+    /// <summary>
+    /// A record passed over is kept by its place in the blob: read again (a look-back, the next window's margin), it is
+    /// the same one, with its size, at the same time. One with no time of its own takes the record before it's; one with
+    /// none before it in the blob takes the blob's hour, which every read of it gives too.
+    /// </summary>
+    [Theory]
+    [InlineData("no text", "2026-01-15 15:30:58", "2026-01-15 15:31:00")]
+    [InlineData("past the longest kept", "2026-01-15 15:30:58", "2026-01-15 15:31:00")]
+    [InlineData("no time", "2026-01-15 15:31:06", "2026-01-15 15:31:00")]
+    [InlineData("not a record", "2026-01-15 15:31:06", "2026-01-15 15:31:00")]
+    [InlineData("no time", "2026-01-15 15:00:00", "2026-01-15 15:00:00")]
+    public async Task A_record_passed_over_counts_once_in_the_window_of_its_time(string what, string after, string window)
+    {
+        var line = "";
+        var blobs = WithRecord(r => line = UnreadableRecord(what, r, "2026-01-15 15:31:02"), after);
+        // A probe as long as the blob: every stretch is read from the blob's start, so every one reads the record.
+        var reader = Reader(blobs, probeBytes: 1 << 20, chunkBytes: 512, maxRecordBytes: 16_384);
+
+        await LinesAsync(reader, "2026-01-15 15:30:00", "2026-01-15 15:32:00");
+        await LinesAsync(reader, "2026-01-15 15:31:00", "2026-01-15 15:33:00");
+        await LinesAsync(reader, "2026-01-15 15:00:00", "2026-01-15 15:01:00");
+
+        const long Minute = 60_000_000;
+        var start = Micros(window);
+        long size = Encoding.UTF8.GetByteCount(line) + 1;
+        Assert.Equal((1, size), reader.Stats.PassedOverIn(long.MinValue, long.MaxValue));
+        Assert.Equal((1, size), reader.Stats.PassedOverIn(start, start + Minute));
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(start - Minute, start));
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(start + Minute, start + 2 * Minute));
+    }
+
+    /// <summary>A record past the longest kept whose start names another server is not the server's log: not counted.</summary>
+    [Fact]
+    public async Task A_record_past_the_longest_kept_of_another_server_is_not_counted()
+    {
+        var other = Id[..Id.LastIndexOf('/')] + "/ORDERS-R1";
+        var blobs = WithRecord(r => AzureRecords.Record(r with { Message = r.Message + new string('x', 20_000) }, other), "2026-01-15 15:31:06");
+        var reader = Reader(blobs, 256, 512, maxRecordBytes: 16_384);
+
+        var lines = await LinesAsync(reader, "2026-01-15 15:31:00", "2026-01-15 15:32:00");
+
+        Assert.Equal(await LinesAsync(Reader(BlobsOf(AzureRecords.FixtureRows("traffic")), 256, 512), "2026-01-15 15:31:00", "2026-01-15 15:32:00"), lines);
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(long.MinValue, long.MaxValue));
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(1, 0, 1)]
+    [InlineData(1, 1, 0)]
+    public void A_probe_a_range_or_a_longest_record_of_nothing_is_refused(int probeBytes, int chunkBytes, int maxRecordBytes) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => Reader(new FakeBlobs(), probeBytes, chunkBytes, maxRecordBytes: maxRecordBytes));
 
     /// <summary>
     /// The oldest kept is the first record of the server's first blob: one list of one name, and one read. A window

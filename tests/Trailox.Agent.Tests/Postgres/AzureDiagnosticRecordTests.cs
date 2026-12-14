@@ -173,6 +173,49 @@ public class AzureDiagnosticRecordTests
         Assert.Equal(AzureDiagnosticRecord.Kind.Unreadable, kind);
         Assert.Null(row);
     }
+
+    /// <summary>
+    /// A record not made a row gives its time from as much of it as there is, so it counts in the window of its time: a
+    /// whole one with no text, or the start of one too long to read whole. Its properties are read in order up to the
+    /// first cut off; a time cut off, or after a value cut off, is none.
+    /// </summary>
+    [Theory]
+    [InlineData("whole", "2026-01-15 15:31:02.123")]
+    [InlineData("{\"time\":\"2026-01-15T15:31:02.123Z\",", "2026-01-15 15:31:02.123")]
+    [InlineData("{\"time\":\"2026-01-15T15:31:02.123Z\",\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\",\"properties\":{\"message\":\"select", "2026-01-15 15:31:02.123")]
+    [InlineData("{\"time\":\"2026-01-15T15:31:02.123Z\",\"resourceId\":\"ID\" not JSON from here", "2026-01-15 15:31:02.123")]
+    [InlineData("{\"time\":\"2026-01-15T15:31:0", null)]
+    [InlineData("{\"resourceId\":\"ID\",\"properties\":{\"message\":\"select\"},\"time\":\"2026-01-15T15:31:02.123Z\"}", "2026-01-15 15:31:02.123")]
+    [InlineData("{\"resourceId\":\"ID\",\"properties\":{\"message\":\"select ...", null)]
+    [InlineData("{\"time\":\"yesterday\",", null)]
+    [InlineData("{\"time\":7,", null)]
+    [InlineData("not json", null)]
+    [InlineData("[{\"time\":\"2026-01-15T15:31:02.123Z\"}]", null)]
+    [InlineData("", null)]
+    public void A_records_start_gives_its_time(string start, string? time)
+    {
+        var json = start == "whole"
+            ? AzureRecords.Record(AzureRecords.FixtureRows("traffic")[0] with { Ticks = new DateTime(2026, 1, 15, 15, 31, 2, 123, DateTimeKind.Utc).Ticks, Message = "" }, Id)
+            : start.Replace("ID", Id, StringComparison.Ordinal);
+
+        var kind = AzureDiagnosticRecord.Head(Encoding.UTF8.GetBytes(json), Id, out var micros);
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Unreadable, kind);
+        Assert.Equal(time is null ? null : (DateTime.Parse(time, CultureInfo.InvariantCulture) - DateTime.UnixEpoch).Ticks / 10, micros);
+    }
+
+    /// <summary>The start of a record too long to read whole that names another resource or category is not the server's: not counted.</summary>
+    [Theory]
+    [InlineData("ORDERS-R1", "PostgreSQLLogs")]
+    [InlineData("ORDERS", "PostgreSQLFlexSessions")]
+    public void A_records_start_that_names_another_resource_or_category_is_not_the_servers(string server, string category)
+    {
+        var row = AzureRecords.FixtureRows("traffic")[0] with { Message = new string('x', 20_000) };
+        var start = AzureRecords.Record(row, Id[..Id.LastIndexOf('/')] + "/" + server, category)[..4096];
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Other, AzureDiagnosticRecord.Head(Encoding.UTF8.GetBytes(start), Id, out var micros));
+        Assert.Null(micros);
+    }
 }
 
 /// <summary>Records as a diagnostic setting writes them, made from the Log Analytics fixtures' rows.</summary>
