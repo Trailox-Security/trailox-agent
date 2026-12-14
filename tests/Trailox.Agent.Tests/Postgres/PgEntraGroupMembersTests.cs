@@ -224,7 +224,7 @@ public class PgEntraGroupMembersTests
     [InlineData(PostgresEngine.LogSourceAzureLogAnalytics, "graph", null)]
     [InlineData(PostgresEngine.LogSourceAzureFiles, "off", null)]
     [InlineData(PostgresEngine.LogSourceAzureFiles, "yes", "options.entra_group_members: graph (read the members")]
-    [InlineData(PostgresEngine.LogSourceFile, "graph", "options.entra_group_members: graph only with log_source: azure_files or azure_log_analytics")]
+    [InlineData(PostgresEngine.LogSourceFile, "graph", "options.entra_group_members: graph only with log_source: azure_files, azure_log_analytics, azure_storage or azure_event_hub")]
     public void The_option_is_graph_or_off_and_only_on_azure(string source, string members, string? problem)
     {
         var problems = new PostgresEngine().Validate(Endpoint(source, members));

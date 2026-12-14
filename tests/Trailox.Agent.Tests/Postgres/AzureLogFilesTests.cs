@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Text;
@@ -5,6 +6,7 @@ using System.Text.Json;
 using Azure.Core;
 using Trailox.Agent.Config;
 using Trailox.Agent.Engines;
+using Trailox.Agent.Engines.MongoDb;
 using Trailox.Agent.Engines.Postgres;
 using Trailox.Agent.Protocol;
 
@@ -68,6 +70,31 @@ public class AzureLogFilesTests
         var azure = new FakeAzure();
         azure.Add(FileName, File.ReadAllBytes(PgFixtures.AzureDownload));
         return azure;
+    }
+
+    private static readonly Func<string, long?> AzureTime = PgLineFormat.Of("%t-%c-").TimeOf;
+
+    /// <summary>One file of these lines, each ended by a newline but (with <paramref name="lastNewline"/> false) the last.</summary>
+    private static FakeAzure FileOf(IEnumerable<string> lines, bool lastNewline = true) => FileOf(string.Join('\n', lines) + (lastNewline ? "\n" : ""));
+
+    private static FakeAzure FileOf(string content)
+    {
+        var azure = new FakeAzure();
+        azure.Add(FileName, Encoding.UTF8.GetBytes(content));
+        return azure;
+    }
+
+    private static AzureLogReader Reader(IAzureLogFiles azure, int chunkBytes = AzureLogReader.ChunkBytes, int maxLineBytes = AzureLogReader.MaxLineBytes) =>
+        new(azure, 1000, (_, _) => Task.CompletedTask, probeBytes: 1024, chunkBytes: chunkBytes, maxLineBytes: maxLineBytes);
+
+    private static async Task<List<string>> TextsAsync(AzureLogReader reader, string from, string to, Func<string, long?>? timeOf = null)
+    {
+        var lines = new List<string>();
+        await foreach (var line in reader.LinesAsync(Micros(from), Micros(to), timeOf ?? AzureTime, CancellationToken.None))
+        {
+            lines.Add(line.Text);
+        }
+        return lines;
     }
 
     private static EndpointConfig Endpoint() => new()
@@ -214,6 +241,214 @@ public class AzureLogFilesTests
 
         Assert.Equal(1, reader.Stats.Files);
         Assert.True(azure.BytesRead < 200);
+    }
+
+    /// <summary>
+    /// 🔴 A line past the longest kept is never held whole: it is passed over to its newline and counted, and the lines
+    ///    around it are read. Here it spans 40 ranges: first in the file, in its middle, and last with or without a newline.
+    /// </summary>
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(240, true)]
+    [InlineData(-1, true)]
+    [InlineData(-1, false)]
+    public async Task A_line_past_the_longest_kept_is_passed_over_and_the_lines_around_it_are_read(int at, bool lastNewline)
+    {
+        var lines = File.ReadAllLines(PgFixtures.AzureDownload);
+        at = at < 0 ? lines.Length + at : at;
+        var expected = await TextsAsync(Reader(FileOf(lines.Where((_, i) => i != at), lastNewline), 512), "2026-01-15 10:52:00", "2026-01-15 11:00:00");
+        var reader = Reader(FileOf(lines.Select((l, i) => i == at ? l + new string('x', 20_000) : l), lastNewline), 512, maxLineBytes: 16_384);
+
+        var read = await TextsAsync(reader, "2026-01-15 10:52:00", "2026-01-15 11:00:00");
+
+        Assert.Equal(expected, read);
+        Assert.Equal(1, reader.Stats.OverlongIn(Micros("2026-01-15 10:52:00"), Micros("2026-01-15 11:00:00")).Lines);
+    }
+
+    /// <summary>
+    /// A line passed over counts once, with its size, however often it is read again (as a look-back does), and in the
+    /// window of its time only. One with no time of its own takes the line before it's, as the parser does; one with no
+    /// line before it read takes the file's hour, so it is not counted in every window that reads it.
+    /// </summary>
+    [Theory]
+    [InlineData("its own time", "2026-01-15 10:57:00")]
+    [InlineData("after a line", "2026-01-15 10:57:00")]
+    [InlineData("first in the file", "2026-01-15 10:00:00")]
+    public async Task A_line_passed_over_counts_once_in_the_window_of_its_time(string where, string window)
+    {
+        var lines = File.ReadAllLines(PgFixtures.AzureDownload).ToList();
+        var at = lines.FindIndex(l => l.StartsWith("2026-01-15 10:57:57", StringComparison.Ordinal));
+        var x = new string('x', 20_000);
+        switch (where)
+        {
+            case "its own time":
+                lines[at] += x;
+                break;
+            case "after a line":
+                lines.Insert(at + 1, x);
+                break;
+            default:
+                lines.Insert(0, x);
+                break;
+        }
+        long bytes = Encoding.UTF8.GetByteCount(lines.Single(l => l.Length >= x.Length)) + 1;
+        var reader = Reader(FileOf(lines), 512, maxLineBytes: 16_384);
+
+        await TextsAsync(reader, "2026-01-15 10:52:00", "2026-01-15 11:00:00");
+        await TextsAsync(reader, "2026-01-15 10:52:00", "2026-01-15 11:00:00");
+
+        const long Minute = 60_000_000;
+        var start = Micros(window);
+        Assert.Equal((1, bytes), reader.Stats.OverlongIn(start, start + Minute));
+        Assert.Equal((0, 0L), reader.Stats.OverlongIn(start - Minute, start));
+        Assert.Equal((0, 0L), reader.Stats.OverlongIn(start + Minute, start + 2 * Minute));
+    }
+
+    /// <summary>
+    /// A line of exactly the longest kept is read, and one byte more is passed over, whether its end or the cap comes at
+    /// a range's edge, at its newline, or inside a range.
+    /// </summary>
+    [Fact]
+    public async Task A_line_of_exactly_the_longest_kept_is_read_and_one_byte_longer_is_not()
+    {
+        var (exact, over, longer, last) = (new string('a', 64), new string('b', 65), new string('c', 200), new string('d', 64));
+        var reader = Reader(FileOf(new[] { exact, over, longer, last }), chunkBytes: 64, maxLineBytes: 64);
+
+        var read = await TextsAsync(reader, "2026-01-15 10:00:00", "2026-01-15 11:00:00", _ => null);
+
+        Assert.Equal(new[] { exact, last }, read);
+        Assert.Equal((2, 66L + 201), reader.Stats.OverlongIn(long.MinValue, long.MaxValue));
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public void A_range_or_a_longest_line_of_nothing_is_refused(int chunkBytes, int maxLineBytes) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AzureLogReader(new FakeAzure(), 1, chunkBytes: chunkBytes, maxLineBytes: maxLineBytes));
+
+    /// <summary>A line longer than a range is read whole, and a character a range ends inside is read whole.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(512)]
+    public async Task A_line_over_several_ranges_is_read_whole(int chunkBytes)
+    {
+        var lines = new[]
+        {
+            "2026-01-15 10:52:42 UTC-6968c633.3c4-LOG:  statement: select 1",
+            "2026-01-15 10:52:43 UTC-6968c633.3c4-LOG:  statement: select '" + string.Concat(Enumerable.Repeat("é日🙂x", 1_000)) + "'",
+            "2026-01-15 10:52:44 UTC-6968c633.3c4-LOG:  statement: select 2",
+        };
+
+        var read = await TextsAsync(Reader(FileOf(lines), chunkBytes), "2026-01-15 10:00:00", "2026-01-15 11:00:00");
+
+        Assert.Equal(lines, read);
+    }
+
+    /// <summary>
+    /// Any file, read in ranges of any size, gives the lines a split on its newlines gives: a newline at either edge of a
+    /// range, a character cut by one, an empty line, a last line with no newline. A line past the longest kept is left
+    /// out and counted.
+    /// </summary>
+    [Fact]
+    public async Task Any_file_read_in_ranges_of_any_size_gives_its_lines()
+    {
+        var random = new Random(15);
+        string[] pieces = { "a", "é", "日", "🙂" };
+        for (var n = 0; n < 600; n++)
+        {
+            var newline = new[] { 0.3, 0.05, 0.01 }[n % 3];
+            var content = new StringBuilder();
+            for (var i = random.Next(0, 300); i > 0; i--)
+            {
+                content.Append(random.NextDouble() < newline ? "\n" : pieces[random.Next(pieces.Length)]);
+            }
+            var (chunkBytes, maxLineBytes) = (random.Next(1, 65), random.Next(1, 200));
+            var lines = content.ToString().Split('\n').ToList();
+            if (lines[^1].Length == 0)
+            {
+                lines.RemoveAt(lines.Count - 1);
+            }
+            var kept = lines.Where(l => Encoding.UTF8.GetByteCount(l) <= maxLineBytes).ToList();
+            var reader = Reader(FileOf(content.ToString()), chunkBytes, maxLineBytes);
+
+            var read = await TextsAsync(reader, "2026-01-15 10:00:00", "2026-01-15 11:00:00", _ => null);
+
+            var at = $"case {n}: ranges of {chunkBytes}, longest kept {maxLineBytes}";
+            Assert.True(kept.SequenceEqual(read), at);
+            Assert.True(lines.Count - kept.Count == reader.Stats.OverlongIn(long.MinValue, long.MaxValue).Lines, at);
+        }
+    }
+
+    /// <summary>
+    /// 🔴 A line longer than a range is carried in one buffer, and only each new range is searched for its newline: it
+    ///    costs its length, not its length times its ranges. Here 257 ranges, which copying it again for each made 69 MB.
+    /// </summary>
+    [Fact]
+    public async Task A_long_line_costs_its_length_not_its_length_times_its_ranges()
+    {
+        var line = "2026-01-15 10:52:42 UTC-6968c633.3c4-LOG:  statement: select '" + new string('x', 256 << 10) + "'";
+        var reader = Reader(FileOf(new[] { line }), chunkBytes: 1024);
+        await using var lines = reader.LinesAsync(Micros("2026-01-15 10:00:00"), Micros("2026-01-15 11:00:00"), AzureTime, CancellationToken.None)
+            .GetAsyncEnumerator();
+        var read = new List<string>();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        while (true)
+        {
+            var next = lines.MoveNextAsync();
+            Assert.True(next.IsCompleted);   // all on this thread, so all its allocations are this thread's
+            if (!await next)
+            {
+                break;
+            }
+            read.Add(lines.Current.Text);
+        }
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(new[] { line }, read);
+        Assert.True(allocated < 16L * line.Length, $"{allocated:N0} bytes allocated for a line of {line.Length:N0}");
+    }
+
+    /// <summary>
+    /// 🔴 A line past the longest kept is never shipped, and counts in the count row's <c>unreadable</c> once, with its
+    ///    size in <c>log_bytes</c>: in the window of its time, not in the next one, which reads it too.
+    /// </summary>
+    [Fact]
+    public async Task A_line_past_the_longest_kept_counts_as_unreadable_in_its_own_window_only()
+    {
+        var lines = File.ReadAllLines(PgFixtures.AzureDownload).ToList();
+        var line = "2026-01-15 10:57:58 UTC-6968c835.441-LOG:  statement: select '" + new string('x', 20_000) + "'";
+        lines.Insert(lines.FindIndex(l => l.StartsWith("2026-01-15 10:58:02", StringComparison.Ordinal)), line);
+
+        foreach (var (from, to, more) in new[] { ("2026-01-15 10:57:00", "2026-01-15 10:58:00", 1), ("2026-01-15 10:58:00", "2026-01-15 10:59:00", 0) })
+        {
+            var expected = await WindowRowsAsync(Fixture(), from, to);
+            var rows = await WindowRowsAsync(FileOf(lines), from, to);
+
+            Assert.Equal(Shipped(expected), Shipped(rows));
+            Assert.Equal(Count(expected, "unreadable") + more, Count(rows, "unreadable"));
+            Assert.Equal(Count(expected, "log_bytes") + more * (line.Length + 1), Count(rows, "log_bytes"));
+        }
+
+        static async Task<List<JsonElement>> WindowRowsAsync(FakeAzure azure, string from, string to)
+        {
+            var format = PgLineFormat.Of("%t-%c-");
+            // Read from the file's start (a probe as long as the file), so the line added moves no window's start.
+            var log = new AzureLogReader(azure, 1000, (_, _) => Task.CompletedTask, probeBytes: 1 << 20, chunkBytes: 512, maxLineBytes: 16_384);
+            var buffer = new ArrayBufferWriter<byte>();
+            var window = new PgWindowReader("orders", Micros(from), Micros(to), new RowSink(buffer), prefix: format,
+                sessions: new PgSessionMap(format), lines: log, azureFile: true);
+            await window.ReadAsync(log, CancellationToken.None);
+            window.WriteCounts();
+            return Encoding.UTF8.GetString(buffer.WrittenSpan).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => JsonDocument.Parse(l).RootElement.Clone()).ToList();
+        }
+
+        static List<string> Shipped(List<JsonElement> rows) => rows.Where(r => S(r, "level") != "summary").Select(r => r.GetRawText()).ToList();
+
+        static long Count(List<JsonElement> rows, string name) =>
+            JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement.GetProperty(name).GetInt64();
     }
 
     [Fact]
@@ -373,7 +608,7 @@ public class AzureLogFilesTests
             Options = new Dictionary<string, string> { ["log_source"] = "file", ["log_directory"] = "/var/log/postgresql", ["azure_server"] = "orders" },
         };
 
-        Assert.Contains(new PostgresEngine().Validate(file), p => p == "options.azure_server: only with log_source: azure_files or azure_log_analytics");
+        Assert.Contains(new PostgresEngine().Validate(file), p => p == "options.azure_server: only with log_source: azure_files, azure_log_analytics, azure_storage or azure_event_hub");
     }
 
     [Theory]

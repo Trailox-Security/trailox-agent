@@ -848,7 +848,7 @@ cannot be passed on by a machine in between; a server or pooler that does not of
 `tls: false`, no TLS and no channel binding. Either refusal is the probe's failure, with what to change.
 
 **Microsoft Entra sign-in** (from 1.23.0, `options.azure_sign_in: entra`; Azure Database for PostgreSQL flexible
-server, `log_source` `azure_files` or `azure_log_analytics`): no password is read. The password is an access token
+server, `log_source` `azure_files`, `azure_log_analytics`, `azure_storage` or `azure_event_hub`): no password is read. The password is an access token
 for scope `https://ossrdbms-aad.database.windows.net/.default`, from the agent's Azure identity as for the log (its
 managed identity, else a service principal from `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` or
 `AZURE_CLIENT_CERTIFICATE_PATH`), asked for when a connection opens with no token held, and kept until 5 minutes before
@@ -861,7 +861,7 @@ rejected password does, and the probe's error names the SQL that maps the role t
 (`pgaadauth_create_principal_with_oid`). A token that cannot be had fails the probe or the task, without a sign-in.
 
 **Microsoft Entra group members** (from 1.24.0, `options.entra_group_members: graph`; `off`, the default, reads
-none): only with `log_source` `azure_files` or `azure_log_analytics`, as the same Azure identity, with an application
+none): only with `log_source` `azure_files`, `azure_log_analytics`, `azure_storage` or `azure_event_hub`, as the same Azure identity, with an application
 token for `https://graph.microsoft.com/.default`. Needs the Microsoft Graph application permission
 `GroupMember.Read.All` (or `Group.Read.All`, `Directory.Read.All`); `User.ReadBasic.All` (or `User.Read.All`,
 `Directory.Read.All`) adds users' names and UPNs. Both reach the whole tenant and need an administrator's consent.
@@ -914,7 +914,9 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   reads to 4 a second (2 for a window that ended more than an hour ago). Azure writes the files about every 20
   minutes, each time the current hour's and the hour before's, so a window that ended within 2 hours fails with
   `not_yet_published` until the newest file holds a line 5 s past its end. The lines are JSON string content: `\"` is a quote, `\n` a newline, and a
-  record's `statement` and `detail_log` follow its text on the same line as `","statement": "...`.
+  record's `statement` and `detail_log` follow its text on the same line as `","statement": "...`. A line longer
+  than 16 MB is never held whole: it is passed over to its newline, and counts once in `unreadable`, with its size in
+  `log_bytes`, of the window of its time (its own, else the line before it's, else the file's hour).
 - `azure_log_analytics` (from 1.22.0), Azure Database for PostgreSQL flexible server: the rows a diagnostic setting
   sends to Log Analytics (category `PostgreSQLLogs`), through the Log Analytics query API, as the same Azure identity
   as `azure_files`, with a token for `https://api.loganalytics.io`.
@@ -942,6 +944,87 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   size) and no `files`. A window that ended within the hour fails with `not_yet_published` until a row stamped 5
   minutes past its end has arrived: rows arrive 120 to 347 s after they are written, in batches that can come after
   a newer one, at worst 176 s behind the newest row already there (6,480 rows over 5.5 hours, measured).
+- `azure_storage` (from 1.30.0), Azure Database for PostgreSQL flexible server: the blobs a diagnostic setting writes
+  to a storage account (category `PostgreSQLLogs`), through the account's blob service, as the same Azure identity as
+  `azure_files`, with a token for `https://storage.azure.com`. A server's blobs are one append blob an hour, named
+  `resourceId=/SUBSCRIPTIONS/{subscription}/RESOURCEGROUPS/{resource group}/PROVIDERS/MICROSOFT.DBFORPOSTGRESQL/FLEXIBLESERVERS/{server}/y={yyyy}/m={MM}/d={dd}/h={HH}/m=00/PT1H.json`,
+  in upper case up to the server's name.
+
+  | call | when |
+  |---|---|
+  | `GET https://{azure_storage_account}.blob.core.windows.net/{azure_storage_container}?restype=container&comp=list&prefix={a day's or a month's names}&maxresults=...`, then each `NextMarker` | the probe (the last day's blobs, and the server's first blob for the oldest record kept); each `pg_log` task, once a day of the window |
+  | the same list, the day of the window's end, then the day after, then a month at a time up to now | a window: until the server's first record at or after its end is found |
+  | `GET` of a blob with `x-ms-range`, 64 KB | to find where a window begins in a blob that starts before it: the blob is halved on the times of its records; from there, or from a later blob's start, the first record at or after the window's end; and the start of the server's first blob, for the probe's oldest record |
+  | `GET` of a blob with `x-ms-range`, 4 MB | from that offset, until a record 5 s past the window's end |
+
+  Every call carries `x-ms-version: 2023-11-03`. The identity needs Storage Blob Data Reader on the container or the
+  account (a 403 `AuthorizationPermissionMismatch` says it lacks it); the account's network rules must let the agent in
+  (a 403 `AuthorizationFailure`). Each line of a blob is one JSON record, `{"time": ..., "resourceId": ...,
+  "category": ..., "properties": {"message": ..., ...}}`. A record whose `resourceId` is not the server's (compared
+  without case), or whose `category` is not `PostgreSQLLogs`, is left alone; one of the server's with no `time`, no
+  `properties` or no `message` counts in `unreadable`. A line longer than 16 MB is never held: it is passed over to
+  its newline and counts in `unreadable`, whichever server's it is (Log Analytics leaves out a record past about
+  64 KB). Each record is made the download's line as a Log Analytics row
+  is: its `properties.message` as JSON string content, then `detail`, `detail_log`, `context` and `statement` as
+  `","detail": "...` and so on (measured: the same 5 hours read from the blobs and from Log Analytics held the same
+  5,976 records). A record is filed in the blob of its own hour, by its own time to the millisecond. Records come in
+  appends about once a minute, each with about the minute before: a line reached its blob 67 to 145 s after it was
+  written (40 appends, measured), and an hour's blob took its last append 1 to 2 minutes after the hour. A window is
+  read once the server's first record at or after its end was written 3 minutes ago, in whichever blob it is: every
+  line written before that record has arrived by then, and the rule does not rest on the order of two blobs' appends.
+  Until then the window fails with `not_yet_published`. With no record after it, a window that ended within the hour
+  fails so too; an older one fails, naming the account: the platform's own sign-ins write records every minute, so
+  none means the server is stopped or nothing sends its log there. ⚠ The lines a server writes just before it stops
+  reach the account when it starts again, in the blob of their own hour, after the lines before them (measured: 20
+  hours late); whether before or after the first record after the restart is not measured, which the 3 minutes cover.
+  `oldestLogMicros` is the time of the server's first record kept. A 429, 500 or 503 is sent again after its `Retry-After` (else 2, 4, 8 s), 3 times. Blob
+  reads are paced to 4 a second (2 for a window that ended more than an hour ago) and give `files` (the blobs read)
+  and `bytes`.
+- `azure_event_hub` (from 1.31.0), Azure Database for PostgreSQL flexible server: the events a diagnostic setting
+  streams to an event hub (category `PostgreSQLLogs`), through Microsoft's Event Hubs client over AMQP
+  (`{azure_event_hub_namespace}.servicebus.windows.net` on port 5671, or on 443 with `azure_event_hub_transport:
+  websockets`), as the same Azure identity as `azure_files`, with a token for `https://eventhubs.azure.net`, in the
+  consumer group `azure_event_hub_consumer_group` of the hub `azure_event_hub`. One connection serves every read.
+
+  | call | when |
+  |---|---|
+  | the hub's partition ids, then each partition's properties (first and last sequence number, last enqueued time) | the probe; each `pg_log` task |
+  | a partition's events from its first kept, the first only | the probe's oldest kept, and a task's check of what the hub dropped |
+  | a partition's events from 1 minute before a time, until the first that holds a record of the server at or after it, and no further than 1 hour 3 minutes past the time | a window: a record after its end |
+  | each partition's events from 15 minutes ago, until the first that holds a record of the server, 16 MB at most in all | the probe |
+  | each partition's events from 1 minute 5 s before the stretch's start to 3 minutes 5 s past its end (and the first after that), or to its last event as it stood | a window's records, and each look-back's (a session's sign-in before the window) |
+
+  A read is a receiver with no owner level ("epoch"), that fetches nothing ahead, asking for 2 events at a time; a wait
+  of 5 s with none while the partition holds more is waited through, and six in a row fail the task. It keeps no
+  checkpoint and consumes nothing. In a consumer group where a reader
+  owns the partitions, Azure refuses it ("non-epoch receiver is not allowed", measured) and never the owner: the task
+  fails with a message to give the agent a consumer group of its own. The identity needs Azure Event Hubs Data Receiver
+  on the hub or its namespace (a refusal names it); a hub or consumer group that is not there, or a namespace the
+  agent cannot reach, or a namespace that is not found, fails with what to check, as does an agent with no Azure
+  identity. Each event is `{"records": [...]}` (measured: about one event a minute, each with the minute before in the
+  order written, 15 to 41 records, 16 to 43 KB, one resource each). A
+  record is read as a storage account's line (above): another resource's, or another category's, is left alone, and one
+  of the server's with no `time`, no `properties` or no `message` counts in `unreadable`; an event that is not
+  `{"records": [...]}` counts in `unreadable` once. The hub took each record 67 to 128 s after it was written (691
+  records in 36 events over 50 minutes, two partitions, measured), and spreads one server's events over its
+  partitions, so the partitions are read together and merged: a record is given once every partition has gone more
+  than 3 minutes past it, as no record that old can still come (records of one millisecond in the order the hub took
+  them). A window so holds a few minutes of the server's lines, 128 MB at most (about 350 lines a second of 300
+  bytes): past that it fails. Of the records after the stretch only the first is kept, and it ends the read. A window
+  is read once a record of the server at or after its end was written 3 minutes ago, in whichever partition: in a
+  partition the first event that holds one gives it, not always the earliest, which only makes the wait longer. Until
+  then the window fails with `not_yet_published`; with no record after it in the hour after it (the hub is read that
+  far for one, and no further), a window that ended within the hour fails so too, and an older one fails, naming the
+  hub. 🔴 A window is never read in part: it fails when a partition's first event read is not the one after its
+  oldest kept (the hub dropped the window's start while it was read), when a partition's events skip a sequence number
+  (a partition numbers them one by one), and when the hub took a record more than 3 minutes after it was written,
+  after records already given. ⚠ A hub keeps events for its retention only (1 day on Basic, up to 7 on Standard). A
+  partition numbers its events from 0, so one whose first kept is not event 0 has dropped events: a window that
+  begins less than 1 minute 5 s after the latest such partition's first kept event fails as gone, and is never read as
+  the part that is left. `oldestLogMicros` is the hub's first event when it has dropped none, and else that time and
+  1 minute 5 s. Reads are paced to `azure_event_hub_read_kb_per_second` KB a second (512 by default; every reader of the
+  hub shares its egress, 2 MB/s for each throughput unit) and give `files` (the partitions read) and `bytes` (the
+  events' size).
 - `file`, a self-managed server: the directory `options.log_directory`, mounted read-only. Only `.json` files are
   read when there are any, else `.csv`, else stderr. A file covers [the time in its name, its last write]. From
   1.22.0 a stderr file of any prefix but RDS's that starts before the window is read from where the window begins,
@@ -1042,7 +1125,8 @@ or `execute` record's text as logged, both with passwords replaced.
   column name to PostgreSQL), a word where an option takes one (`COPY ... (NULL marker)`, `LOCALE x`), and words of
   a closed list (`true`, `on`, `csv`, an isolation level).
 
-**Azure's Microsoft Entra line** (from 1.24.0, `azure_files` and `azure_log_analytics` only). For a sign-in with a
+**Azure's Microsoft Entra line** (from 1.24.0, `azure_files` and `azure_log_analytics`, from 1.30.0
+`azure_storage`, and from 1.31.0 `azure_event_hub`, only). For a sign-in with a
 Microsoft Entra token, Azure Database for PostgreSQL writes a line of its own in the session, after `connection
 received:` and before `connection authenticated:`: `Microsoft Entra ID connection authorized: role=<role> UPN=<upn>
 role_oid=<oid>, token_oid=<oid>, unique_name=<name>` for a user, `... role=<role> appid=<application id> oid=<object
@@ -1156,7 +1240,8 @@ grouped per minute.
 
   From 1.22.0 the count row adds `look_backs` (reads of the log before the window for a session's sign-in),
   `counted.no_user` (records shipped without a user: their session's sign-in was not found) and `counted.forged`;
-  `log_bytes` is also given for `azure_files` and `azure_log_analytics`. From 1.24.0, `counted.entra_unverified`
+  `log_bytes` is also given for `azure_files` and `azure_log_analytics`, from 1.30.0 `azure_storage`, and from 1.31.0
+  `azure_event_hub`. From 1.24.0, `counted.entra_unverified`
   (Azure's Microsoft Entra lines that could not be told to be Azure's, above). From 1.29.0, `counted.statement_unread`,
   `counted.statement_context` and `counted.audit_unread` (**Statement text**, above); and a stderr line that is no
   record's own counts in `unreadable`. From 1.30.0, `refusals` (refused statements taken), `refusal_rows`,
@@ -1241,7 +1326,8 @@ text's shape (from 1.29.0).
 
 **The probe** reports `caps.postgres` in the check-in: `platform` (`rds`, `aurora`, `self_managed`, and from 1.21.0
 `azure` for Azure Database for PostgreSQL flexible server, where the server defines Azure's own setting
-`azure.extensions`), `logSource` (`rds_api`, `file`, from 1.22.0 `azure_files` and `azure_log_analytics`),
+`azure.extensions`), `logSource` (`rds_api`, `file`, from 1.22.0 `azure_files` and `azure_log_analytics`, from 1.30.0 `azure_storage`,
+from 1.31.0 `azure_event_hub`),
 `logFormat`, `serverVersionNum`, `statStatements`, from 1.24.0 `entraGroupMembers` (`options.entra_group_members` is
 `graph`: the agent reads `catalog_entra_group_members`), `instances` (`id`, `role`, `oldestLogMicros`, `logFileMinutes`)
 and `checks` (`name`, `status` `ok`/`warn`/`fail`, `message`): from 1.23.0 `entra_sign_in` (with
@@ -1254,6 +1340,11 @@ the first group, or why no token could be had), `role`, `logging`, `lc_messages`
 (where pgaudit is loaded, and from 1.24.0 on Azure where `log_line_prefix` writes `%u`: a warning at `terse`), `instances` (each replica signed in to once), `replicas`,
 `log_files` (for `azure_files`, the files listed and the oldest), `log_analytics` (for `azure_log_analytics`, the
 server's rows in the last day and the oldest kept: a failure with none, a warning when another table also holds them),
+from 1.30.0 `storage_logs` (for `azure_storage`, the server's hourly blobs in the last day, the newest write and the
+oldest record kept: a failure with none, or with no write for an hour), from 1.31.0 `event_hub` (for
+`azure_event_hub`, a record of the server in the hub in the last 15 minutes, read until the first and 16 MB at most,
+the partitions and the consumer group read, and from when the hub holds events: a failure with no event, or with none
+of the server's in 15 minutes; a warning when 16 MB held none of them; a refusal is the check's failure, worded),
 and from 1.21.0 `log_line_prefix` (the prefix, and
 which of `%u`, `%c` and `%p` it lacks; in 1.21.0 a warning when it is not a prefix the agent reads stderr lines of;
 from 1.22.0 `ok` when a line's user can be found, a warning when none of the three is there or `%a` comes before
@@ -1268,17 +1359,19 @@ primary's host is its own RDS instance endpoint (`<primary id>.<hash>.<region>.r
 host (an address, a CNAME, an Aurora cluster endpoint) each replica must be `id=host`, or the endpoint is
 invalid.
 
-**Azure instances** (from 1.25.0, `options.instances` with `azure_files` or `azure_log_analytics`): the primary's
+**Azure instances** (from 1.25.0, `options.instances` with `azure_files` or `azure_log_analytics`, from 1.30.0
+`azure_storage`, from 1.31.0 `azure_event_hub`): the primary's
 `azure_server` first, then each read replica's flexible server name, each `name` or `name=host`. A replica given as
 `name` alone gets the primary's host with its first label replaced (`orders-r1.postgres.database.azure.com`), only
 when `host` begins with `<azure_server>.`; otherwise each replica must be `name=host`. With `azure_sign_in: entra`
 every replica's host must be its own Azure name (`<name>.postgres.database.azure.com`), as the primary's. Without
 `instances` the source is its `azure_server` alone, as before. Each server's log is read through its own resource
-(`flexibleServers/{name}/logFiles`, or its own rows in Log Analytics, `_ResourceId` the replica's), each window reads
+(`flexibleServers/{name}/logFiles`, or its own rows in Log Analytics, `_ResourceId` the replica's, or its own blobs
+under its resource id in the same container), each window reads
 every server in order, primary first, and each server's rows carry its name in `instance`. A line's session (`%c`) is
 followed within its own server's log only. A replica's line whose text the primary wrote in the same window is not
 shipped: a new replica's log download holds a copy of the primary's log up to the replica's creation
-(measured). The probe reports `instances` and a `log_files` or `log_analytics` check for each server. The `replicas`
+(measured). The probe reports `instances` and a `log_files`, `log_analytics` or `storage_logs` check for each server. The `replicas`
 check counts the connections in `pg_stat_replication` whose `application_name` starts `azure_asyncreplica_` (Azure's
 name for a read replica's) against the replicas listed; the high-availability standby's two connections
 (`azure_standby_<id>_standby` and `<server>-<suffix>`, `quorum` in `synchronous_standby_names`) and any logical

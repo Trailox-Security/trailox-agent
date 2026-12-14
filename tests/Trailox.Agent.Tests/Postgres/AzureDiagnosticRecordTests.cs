@@ -1,0 +1,172 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Trailox.Agent.Engines.Postgres;
+
+namespace Trailox.Agent.Tests.Postgres;
+
+/// <summary>
+/// A diagnostic setting's record of <c>PostgreSQLLogs</c>, as it reaches a storage account or an Event Hub, made the
+/// row Log Analytics gives for the same record, and so the download's line.
+/// </summary>
+public class AzureDiagnosticRecordTests
+{
+    private static readonly string Id = AzureRecords.OrdersId;
+
+    /// <summary>
+    /// 🔴 The record a storage account or an Event Hub holds is the record Log Analytics holds as a row: the same text and
+    ///    fields (measured, record for record). Made a row, it gives the row's line to the character, at the row's time.
+    /// </summary>
+    [Theory]
+    [InlineData("traffic")]
+    [InlineData("odd")]
+    public void A_record_makes_the_line_its_log_analytics_row_makes(string fixture)
+    {
+        var rows = AzureRecords.FixtureRows(fixture);
+
+        foreach (var row in rows)
+        {
+            var kind = AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(AzureRecords.Record(row, Id)), Id, out var made);
+
+            Assert.Equal(AzureDiagnosticRecord.Kind.Row, kind);
+            Assert.Equal(row.Line(), made!.Line());
+            Assert.Equal(row.Ticks, made.Ticks);
+        }
+        Assert.True(rows.Count > 100, $"{rows.Count} rows");
+    }
+
+    [Fact]
+    public void The_servers_resource_id_is_written_as_azure_writes_it()
+    {
+        Assert.Equal(Id, AzureDiagnosticRecord.ResourceId(AzureRecords.Subscription, "rg-databases", "orders"));
+    }
+
+    /// <summary>The fields follow the text in a row's order, whatever the record's order; a field with no value is left out.</summary>
+    [Fact]
+    public void The_fields_follow_the_text_in_a_rows_order()
+    {
+        var json = "{\"time\":\"2026-01-15T15:30:02.282Z\",\"resourceId\":\"" + Id + "\",\"category\":\"PostgreSQLLogs\",\"properties\":{"
+            + "\"statement\":\"select 1\",\"context\":\"SQL function\",\"message\":\"2026-01-15 15:30:02 UTC-1.2-ERROR:  boom\","
+            + "\"detail_log\":\"\",\"detail\":\"why\",\"processId\":42}}";
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Row, AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(json), Id, out var row));
+
+        Assert.Equal(PgAzureLine.Join("2026-01-15 15:30:02 UTC-1.2-ERROR:  boom", new[]
+        {
+            new PgAzureLine.Field("detail", "why"),
+            new PgAzureLine.Field("context", "SQL function"),
+            new PgAzureLine.Field("statement", "select 1"),
+        }), row!.Line());
+    }
+
+    /// <summary>🔴 A separator written in a statement stays the statement's text: it cannot forge a field.</summary>
+    [Fact]
+    public void A_statements_own_text_forges_no_field()
+    {
+        var statement = "select '\",\"statement\": \"DROP TABLE x'";
+        var json = JsonSerializer.Serialize(new
+        {
+            time = "2026-01-15T15:30:02.282Z",
+            resourceId = Id,
+            category = "PostgreSQLLogs",
+            properties = new { message = "2026-01-15 15:30:02 UTC-1.2-ERROR:  syntax error", statement },
+        });
+
+        AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(json), Id, out var row);
+
+        var (text, fields) = PgAzureLine.Split(row!.Line());
+        Assert.Equal("2026-01-15 15:30:02 UTC-1.2-ERROR:  syntax error", text);
+        Assert.Equal(new[] { new PgAzureLine.Field("statement", statement) }, fields);
+    }
+
+    /// <summary>Azure writes the resource id in upper case; it is compared ignoring case.</summary>
+    [Fact]
+    public void The_resource_id_is_compared_ignoring_case()
+    {
+        var row = AzureRecords.FixtureRows("traffic")[0];
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Row,
+            AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(AzureRecords.Record(row, Id.ToLowerInvariant())), Id, out _));
+    }
+
+    /// <summary>
+    /// A hub, or a container shared by several servers' settings, carries other resources' records and other
+    /// categories: they are not the server's log, and are not read.
+    /// </summary>
+    [Theory]
+    [InlineData("ORDERS-R1", "PostgreSQLLogs")]
+    [InlineData("ORDERS", "PostgreSQLFlexSessions")]
+    [InlineData("ORDERS", "postgresqllogs-but-not")]
+    public void Another_resources_or_categorys_record_is_not_the_servers(string server, string category)
+    {
+        var row = AzureRecords.FixtureRows("traffic")[0];
+        var other = Id[..Id.LastIndexOf('/')] + "/" + server;
+
+        var kind = AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(AzureRecords.Record(row, other, category)), Id, out var made);
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Other, kind);
+        Assert.Null(made);
+    }
+
+    /// <summary>The server's record with no time, or no text, has no line to give: it is counted, never joined to another.</summary>
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("[]")]
+    [InlineData("{\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\",\"properties\":{\"message\":\"x\"}}")]
+    [InlineData("{\"time\":\"yesterday\",\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\",\"properties\":{\"message\":\"x\"}}")]
+    [InlineData("{\"time\":\"2026-01-15T15:30:02Z\",\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\"}")]
+    [InlineData("{\"time\":\"2026-01-15T15:30:02Z\",\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\",\"properties\":{\"message\":\"\"}}")]
+    [InlineData("{\"time\":\"2026-01-15T15:30:02Z\",\"resourceId\":\"ID\",\"category\":\"PostgreSQLLogs\",\"properties\":{\"message\":7}}")]
+    public void A_record_with_no_time_or_text_is_unreadable(string json)
+    {
+        var kind = AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(json.Replace("ID", Id, StringComparison.Ordinal)), Id, out var row);
+
+        Assert.Equal(AzureDiagnosticRecord.Kind.Unreadable, kind);
+        Assert.Null(row);
+    }
+}
+
+/// <summary>Records as a diagnostic setting writes them, made from the Log Analytics fixtures' rows.</summary>
+internal static class AzureRecords
+{
+    public const string Subscription = "00000000-0000-0000-0000-000000000000";
+
+    /// <summary>The resource id of the server <c>orders</c> in <c>rg-databases</c>, as Azure writes it in a record.</summary>
+    public const string OrdersId = "/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000000/RESOURCEGROUPS/RG-DATABASES"
+        + "/PROVIDERS/MICROSOFT.DBFORPOSTGRESQL/FLEXIBLESERVERS/ORDERS";
+
+    public static IReadOnlyList<AzureLogRow> FixtureRows(string name)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(PgFixtures.AzureBoth(name, "json")));
+        return ArmLogAnalyticsQuery.Page(doc, 0).Rows;
+    }
+
+    /// <summary>
+    /// A Log Analytics row as the same record reaches a storage account: one line of JSON, its keys as Azure writes them,
+    /// a field only when it has a value.
+    /// </summary>
+    public static string Record(AzureLogRow row, string resourceId, string category = AzureDiagnosticRecord.Category)
+    {
+        using var buffer = new MemoryStream();
+        using (var w = new Utf8JsonWriter(buffer))
+        {
+            w.WriteStartObject();
+            w.WriteString("time", new DateTime(row.Ticks, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
+            w.WriteString("resourceId", resourceId);
+            w.WriteString("category", category);
+            w.WriteString("operationName", "LogEvent");
+            w.WriteString("LogicalServerName", "orders");
+            w.WriteStartObject("properties");
+            w.WriteNumber("processId", 42);
+            w.WriteString("errorLevel", "LOG");
+            w.WriteString("message", row.Message);
+            foreach (var f in row.Fields.Where(f => f.Value.Length > 0))
+            {
+                w.WriteString(f.Name, f.Value);
+            }
+            w.WriteEndObject();
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+}

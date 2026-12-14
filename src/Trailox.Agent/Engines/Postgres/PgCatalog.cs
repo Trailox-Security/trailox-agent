@@ -247,7 +247,7 @@ public sealed class PgCatalog
         }
         // Azure set to "Microsoft Entra authentication only" refuses every password so (measured on PostgreSQL 17).
         if (message.Contains("pg_hba.conf rejects connection", StringComparison.Ordinal)
-            && _endpoint.Options.GetValueOrDefault("log_source") is PostgresEngine.LogSourceAzureFiles or PostgresEngine.LogSourceAzureLogAnalytics)
+            && PostgresEngine.IsAzureSource(_endpoint.Options.GetValueOrDefault("log_source")))
         {
             return $"PostgreSQL {host}: {message}. A server set to Microsoft Entra authentication only refuses every password so: "
                 + "sign in with options.azure_sign_in: entra";

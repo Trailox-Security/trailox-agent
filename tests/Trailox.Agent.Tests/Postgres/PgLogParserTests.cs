@@ -359,6 +359,30 @@ public class PgLogParserTests
         Assert.Equal(0, malformed);
     }
 
+    /// <summary>
+    /// 🔴 A refused client chooses its user name, and the pid is read from the first ":[digits]:". A name that puts there
+    ///    a number no int holds, or digits of another script, followed by a level, stopped the read of the file at that
+    ///    line, on every run. The line is one we cannot read, as a prefix we do not know is: it counts once, its TAB line
+    ///    with it, and the lines around it are read.
+    /// </summary>
+    [Theory]
+    [InlineData("x:[99999999999]:FATAL: y")]
+    [InlineData("x:[2147483648]:1:28P01:2026-10-22 06:10:01 UTC::0:6712a.1b:FATAL: y")]
+    [InlineData("x:[٣]:FATAL: y")]
+    public void A_pid_that_is_not_an_int_is_one_unread_line_and_the_lines_around_it_are_read(string user)
+    {
+        var done = Parse(PgLogFormat.Stderr, string.Join('\n',
+            "2026-10-22 06:10:01 UTC:192.0.2.10(1):app@appdb:[4]:LOG:  connection authorized: user=app database=appdb",
+            $"2026-10-22 06:10:01 UTC:192.0.2.10(2):{user}@appdb:[5]:FATAL:  password authentication failed for user \"{user}\"",
+            "\tits second line",
+            "2026-10-22 06:10:02 UTC:192.0.2.10(3):app@appdb:[6]:LOG:  connection received: host=192.0.2.10 port=3"), out var malformed);
+
+        var unread = Assert.Single(done, r => r.UnreadLines > 0);
+        Assert.Equal((1, false, T0), (unread.UnreadLines, unread.Preamble, unread.TsMicros));
+        Assert.Equal(new[] { 4, 6 }, done.Where(r => r.UnreadLines == 0).Select(r => r.Pid));
+        Assert.Equal(0, malformed);
+    }
+
     private static string Csv(params string[] fields) =>
         string.Join(',', fields.Select(f => f.IndexOfAny(new[] { ',', '"', '\n' }) >= 0 ? "\"" + f.Replace("\"", "\"\"") + "\"" : f));
 
