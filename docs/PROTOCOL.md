@@ -914,7 +914,9 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   reads to 4 a second (2 for a window that ended more than an hour ago). Azure writes the files about every 20
   minutes, each time the current hour's and the hour before's, so a window that ended within 2 hours fails with
   `not_yet_published` until the newest file holds a line 5 s past its end. The lines are JSON string content: `\"` is a quote, `\n` a newline, and a
-  record's `statement` and `detail_log` follow its text on the same line as `","statement": "...`.
+  record's `statement` and `detail_log` follow its text on the same line as `","statement": "...`. A line longer
+  than 16 MB is never held whole: it is passed over to its newline, and counts once in `unreadable`, with its size in
+  `log_bytes`, of the window of its time (its own, else the line before it's, else the file's hour).
 - `azure_log_analytics` (from 1.22.0), Azure Database for PostgreSQL flexible server: the rows a diagnostic setting
   sends to Log Analytics (category `PostgreSQLLogs`), through the Log Analytics query API, as the same Azure identity
   as `azure_files`, with a token for `https://api.loganalytics.io`.
