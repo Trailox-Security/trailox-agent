@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -311,6 +312,13 @@ public sealed class AzureStorageLogReader : IAzureLog
     public const int ChunkBytes = 4 << 20;
     public const int ProbeBytes = 64 << 10;
 
+    /// <summary>
+    /// The longest record read: a longer one is passed over to its newline and counted unreadable, whichever server's it
+    /// is, never held whole (a blob is anyone's who can write to the container). Log Analytics leaves out a record past
+    /// about 64 KB, so this keeps far more than the other Azure source does.
+    /// </summary>
+    public const int MaxRecordBytes = 16 << 20;
+
     /// <summary>The most names one list returns: a month of hourly blobs is 744.</summary>
     private const int ListMax = 10_000;
 
@@ -328,12 +336,14 @@ public sealed class AzureStorageLogReader : IAzureLog
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly int _probeBytes;
     private readonly int _chunkBytes;
+    private readonly int _maxRecordBytes;
     private DateTime _nextRead = DateTime.MinValue;
 
     /// <param name="resourceId">The server's resource id: only its records are read (<see cref="AzureDiagnosticRecord.ResourceId"/>).</param>
     /// <param name="readsPerSecond">How fast the blobs are read, at most.</param>
     public AzureStorageLogReader(IAzureLogBlobs blobs, string resourceId, double readsPerSecond, Func<DateTime>? utcNow = null,
-        Func<TimeSpan, CancellationToken, Task>? delay = null, int probeBytes = ProbeBytes, int chunkBytes = ChunkBytes)
+        Func<TimeSpan, CancellationToken, Task>? delay = null, int probeBytes = ProbeBytes, int chunkBytes = ChunkBytes,
+        int maxRecordBytes = MaxRecordBytes)
     {
         _blobs = blobs;
         _resourceId = resourceId;
@@ -343,6 +353,7 @@ public sealed class AzureStorageLogReader : IAzureLog
         _delay = delay ?? Task.Delay;
         _probeBytes = probeBytes;
         _chunkBytes = chunkBytes;
+        _maxRecordBytes = maxRecordBytes;
     }
 
     public AzureReadStats Stats { get; } = new();
@@ -535,47 +546,82 @@ public sealed class AzureStorageLogReader : IAzureLog
 
     /// <summary>
     /// The blob's records from <paramref name="offset"/>, in ranges of <paramref name="rangeBytes"/>; past 0, the first
-    /// (partial) line is left out. A record longer than a range is joined across ranges.
+    /// (partial) line is left out. A record longer than a range is carried across ranges in one growing buffer, and only
+    /// each new range is searched for its newline, so a long record costs its length, not its length times its ranges.
+    /// One past <see cref="MaxRecordBytes"/> is dropped as it comes and counted unreadable.
     /// </summary>
     private async IAsyncEnumerable<(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row)> RecordsFromAsync(string name, long offset,
         int rangeBytes, [EnumeratorCancellation] CancellationToken ct)
     {
-        var pending = Array.Empty<byte>();
+        var carried = new ArrayBufferWriter<byte>();
+        var overlong = false;
         var skip = offset > 0;
         while (true)
         {
             var chunk = await ReadAsync(name, offset, rangeBytes, ct);
             offset += chunk.Length;
-            var data = pending.Length == 0 ? chunk : Concat(pending, chunk);
             var start = 0;
-            for (var nl = Array.IndexOf(data, (byte)'\n', start); nl >= 0; nl = Array.IndexOf(data, (byte)'\n', start))
+            for (var nl = Array.IndexOf(chunk, (byte)'\n'); nl >= 0; nl = Array.IndexOf(chunk, (byte)'\n', start))
             {
-                var (from, length) = (start, nl - start);
+                var tail = chunk.AsMemory(start, nl - start);
                 start = nl + 1;
                 if (skip)
                 {
                     skip = false;
-                    continue;
                 }
-                if (length > 0)
+                else if (overlong || carried.WrittenCount + tail.Length > _maxRecordBytes)
                 {
-                    var kind = AzureDiagnosticRecord.Read(data.AsMemory(from, length), _resourceId, out var row);
-                    yield return (kind, row);
+                    yield return (AzureDiagnosticRecord.Kind.Unreadable, null);
                 }
+                else if (carried.WrittenCount + tail.Length > 0)
+                {
+                    yield return Record(carried, tail);
+                }
+                carried.ResetWrittenCount();
+                overlong = false;
             }
-            pending = data.AsSpan(start).ToArray();
+            var rest = chunk.AsMemory(start);
+            if (skip || overlong)
+            {
+                // The partial first line, or a record past the longest kept: nothing of it is kept.
+            }
+            else if (carried.WrittenCount + rest.Length > _maxRecordBytes)
+            {
+                overlong = true;
+                carried.ResetWrittenCount();
+            }
+            else
+            {
+                carried.Write(rest.Span);
+            }
             if (chunk.Length < rangeBytes)
             {
                 // The end of the blob. Every append ends in a newline (measured), so what is left is a record cut off
                 // where a list or read stopped, or nothing.
-                if (pending.Length > 0 && !skip)
+                if (overlong)
                 {
-                    var kind = AzureDiagnosticRecord.Read(pending, _resourceId, out var row);
-                    yield return (kind, row);
+                    yield return (AzureDiagnosticRecord.Kind.Unreadable, null);
+                }
+                else if (carried.WrittenCount > 0 && !skip)
+                {
+                    yield return Record(carried, ReadOnlyMemory<byte>.Empty);
                 }
                 yield break;
             }
         }
+    }
+
+    /// <summary>The record that is what was carried and then <paramref name="tail"/>; read before the buffer is used again.</summary>
+    private (AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row) Record(ArrayBufferWriter<byte> carried, ReadOnlyMemory<byte> tail)
+    {
+        var whole = tail;
+        if (carried.WrittenCount > 0)
+        {
+            carried.Write(tail.Span);
+            whole = carried.WrittenMemory;
+        }
+        var kind = AzureDiagnosticRecord.Read(whole, _resourceId, out var row);
+        return (kind, row);
     }
 
     private async Task<byte[]> ReadAsync(string name, long offset, int count, CancellationToken ct)
@@ -591,14 +637,6 @@ public sealed class AzureStorageLogReader : IAzureLog
         Stats.Bytes += bytes.Length;
         Runner.TaskHeartbeat.Beat();
         return bytes;
-    }
-
-    private static byte[] Concat(byte[] a, byte[] b)
-    {
-        var all = new byte[a.Length + b.Length];
-        a.CopyTo(all, 0);
-        b.CopyTo(all, a.Length);
-        return all;
     }
 
     private static long Micros(DateTime utc) => (utc - DateTime.UnixEpoch).Ticks / 10;

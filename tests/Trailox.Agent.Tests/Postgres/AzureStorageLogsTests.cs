@@ -158,8 +158,8 @@ public class AzureStorageLogsTests
     }
 
     private static AzureStorageLogReader Reader(IAzureLogBlobs blobs, int probeBytes = AzureStorageLogReader.ProbeBytes,
-        int chunkBytes = AzureStorageLogReader.ChunkBytes, DateTime? now = null) =>
-        new(blobs, Id, 100, () => now ?? Later, (_, _) => Task.CompletedTask, probeBytes, chunkBytes);
+        int chunkBytes = AzureStorageLogReader.ChunkBytes, DateTime? now = null, int maxRecordBytes = AzureStorageLogReader.MaxRecordBytes) =>
+        new(blobs, Id, 100, () => now ?? Later, (_, _) => Task.CompletedTask, probeBytes, chunkBytes, maxRecordBytes);
 
     /// <summary>
     /// A row as both sources must give it. One field may differ, for a reason that is not the source's: the storage
@@ -367,6 +367,39 @@ public class AzureStorageLogsTests
 
         Assert.Equal(expected, lines);
         Assert.Equal(0, reader.Stats.Unreadable);
+    }
+
+    /// <summary>
+    /// 🔴 A record past the longest kept is never held whole: it is passed over to its newline and counted unreadable,
+    ///    and the records around it are read. Here it spans 40 ranges.
+    /// </summary>
+    [Fact]
+    public async Task A_record_past_the_longest_kept_is_passed_over_and_counted_unreadable()
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        Assert.All(rows, r => Assert.True(Encoding.UTF8.GetByteCount(AzureRecords.Record(r, Id)) < 16_384));
+        var at = rows.ToList().FindIndex(r => r.Micros >= Micros("2026-01-15 15:34:00"));
+        var expected = await LinesAsync(Reader(BlobsOf(rows.Where((_, i) => i != at)), 256, 512), "2026-01-15 15:33:00", "2026-01-15 15:35:00");
+        var blobs = BlobsOf(rows.Select((r, i) => i == at ? r with { Message = r.Message + new string('x', 20_000) } : r));
+        var reader = Reader(blobs, 256, 512, maxRecordBytes: 16_384);
+
+        var lines = await LinesAsync(reader, "2026-01-15 15:33:00", "2026-01-15 15:35:00");
+
+        Assert.Equal(expected, lines);
+        Assert.Equal(1, reader.Stats.Unreadable);
+    }
+
+    /// <summary>The first record after a time passes over a record past the longest kept, to the next one.</summary>
+    [Fact]
+    public async Task The_first_record_after_a_time_passes_over_a_record_past_the_longest_kept()
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        var at = rows.ToList().FindIndex(r => r.Micros >= Micros("2026-01-15 15:36:00"));
+        var blobs = BlobsOf(rows.Select((r, i) => i == at ? r with { Message = r.Message + new string('x', 20_000) } : r));
+
+        var first = await Reader(blobs, 256, 512, maxRecordBytes: 16_384).FirstRecordAtOrAfterAsync(Micros("2026-01-15 15:36:00"), CancellationToken.None);
+
+        Assert.Equal(Micros("2026-01-15 15:36:11.434"), first);
     }
 
     /// <summary>The server's record with no text is counted as unreadable, and joins no record before it.</summary>
