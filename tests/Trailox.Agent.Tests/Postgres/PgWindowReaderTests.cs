@@ -144,11 +144,13 @@ public class PgWindowReaderTests
             R(Start, "LOG", "checkpoint starting: time"),
             new PgLogRecord { TsMicros = long.MinValue, Level = "LOG", Message = "unreadable time" });
 
-        Assert.Equal(new[] { "LOG", "LOG", "LOG", "FATAL", "summary" }, rows.Select(r => r.GetProperty("level").GetString()));
+        Assert.Equal(new[] { "LOG", "LOG", "LOG", "FATAL", "ERROR", "summary" }, rows.Select(r => r.GetProperty("level").GetString()));
         Assert.DoesNotContain(rows, r => r.GetRawText().Contains("4111", StringComparison.Ordinal));
+        Assert.Equal("SELECT number FROM cards WHERE id = ?", rows[4].GetProperty("detail").GetString());
         var counts = Counts(rows);
         Assert.Equal(1, counts.GetProperty("counted").GetProperty("audit").GetInt64());
-        Assert.Equal(2, counts.GetProperty("counted").GetProperty("other").GetInt64());
+        Assert.Equal(1, counts.GetProperty("counted").GetProperty("other").GetInt64());
+        Assert.Equal(1, counts.GetProperty("refusals").GetInt64());
         Assert.Equal(1, counts.GetProperty("unreadable").GetInt64());
         Assert.Equal(4, counts.GetProperty("shipped").GetInt64());
         Assert.StartsWith("Connection matched file", rows[3].GetProperty("detail").GetString());

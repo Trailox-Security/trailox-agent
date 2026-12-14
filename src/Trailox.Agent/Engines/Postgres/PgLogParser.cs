@@ -134,6 +134,11 @@ public sealed class PrefixLogParser : PgLogParser
         _part = Part.Message;
         foreach (var field in fields ?? new List<PgAzureLine.Field>())
         {
+            if (field.Name == PgAzureLine.SqlState)
+            {
+                record.SqlState = record.SqlState.Length == 0 ? field.Value : record.SqlState;
+                continue;
+            }
             Attach(field.Name switch
             {
                 "statement" => "STATEMENT",
@@ -214,7 +219,8 @@ public sealed class PrefixLogParser : PgLogParser
                 _part = Part.Statement;
                 break;
             case "CONTEXT":
-                _current!.HasContext = true;
+                _current!.ServerContext = !_current.HasContext && PgRefusals.IsServerContext(text);
+                _current.HasContext = true;
                 _part = Part.Ignored;
                 break;
             default:
@@ -461,7 +467,8 @@ public sealed class StderrLogParser : PgLogParser
                 _part = Part.Statement;
                 break;
             case "CONTEXT":
-                _current!.HasContext = true;
+                _current!.ServerContext = !_current.HasContext && PgRefusals.IsServerContext(text);
+                _current.HasContext = true;
                 _part = Part.Ignored;
                 break;
             default:

@@ -18,6 +18,12 @@ public static class PgAzureLine
 {
     public readonly record struct Field(string Name, string Value);
 
+    /// <summary>
+    /// The field that carries a record's SQLSTATE: Log Analytics keeps it in a column of its own (<c>SqlErrorCode</c>), which
+    /// a line of the download does not have.
+    /// </summary>
+    public const string SqlState = "sql_state";
+
     /// <summary>The record's text and the fields after it, each unescaped.</summary>
     public static (string Text, List<Field> Fields) Split(string line)
     {

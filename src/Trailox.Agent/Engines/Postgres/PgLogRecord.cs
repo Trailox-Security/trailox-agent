@@ -81,6 +81,13 @@ public sealed class PgLogRecord
     /// </summary>
     public bool HasContext { get; set; }
 
+    /// <summary>
+    /// The first line of the record's CONTEXT is the server's own, so its message is too: a statement a function ran
+    /// (<c>SQL statement "..."</c>), or the parameters of a statement bound in the extended protocol. A function's own
+    /// RAISE has the function's line first. Read by the stderr and Azure parsers, where a record may carry no SQLSTATE.
+    /// </summary>
+    public bool ServerContext { get; set; }
+
     public PgLogFormat Format { get; set; }
 
     /// <summary>

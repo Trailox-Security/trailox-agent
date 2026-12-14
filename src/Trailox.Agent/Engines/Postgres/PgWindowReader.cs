@@ -43,10 +43,12 @@ public sealed class PgWindowReader
     private readonly RowWriter? _rows;
     private readonly SortedDictionary<string, long> _counted = new(StringComparer.Ordinal);
     private readonly PgAuditGroups _audit;
+    private readonly PgRefusals _refusals;
 
     private long _records;
     private long _shipped;
     private long _auditRows;
+    private long _refusalRows;
 
     /// <summary>The bytes of the lines whose time is in the window, as the server wrote them: what it logged, not what was read.</summary>
     private long _logBytes;
@@ -99,6 +101,7 @@ public sealed class PgWindowReader
         _sink = sink;
         _rows = rows;
         _audit = new PgAuditGroups(WriteAudit);
+        _refusals = new PgRefusals(WriteRefusal);
     }
 
     /// <summary>A record past the window's end and its margin was seen: nothing after it can belong to the window.</summary>
@@ -166,6 +169,12 @@ public sealed class PgWindowReader
             _counted["no_user"] = _counted.GetValueOrDefault("no_user") + 1;
         }
         _audit.Advance(r.TsMicros);
+        _refusals.Advance(r.TsMicros);
+        if (r.Level == "ERROR")
+        {
+            AddError(r);
+            return;
+        }
         if (kind == PgRecordKind.Audit)
         {
             AddAudit(r);
@@ -196,6 +205,36 @@ public sealed class PgWindowReader
     }
 
     private void Count(string key) => _counted[key] = _counted.GetValueOrDefault(key) + 1;
+
+    /// <summary>
+    /// An ERROR: a refusal for want of a privilege groups per minute (<see cref="PgRefusals"/>); any other is counted per
+    /// SQLSTATE class (<c>error_23</c>), or as <c>error</c> when its code is not known.
+    /// </summary>
+    private void AddError(PgLogRecord r)
+    {
+        var code = PgRefusals.Code(r, _english);
+        if (code != PgRefusals.InsufficientPrivilege)
+        {
+            Count(code.Length > 0 ? "error_" + code[..2] : "error");
+            return;
+        }
+        if (r.Statement.Length == 0)
+        {
+            _refusals.Add(r, code, "", "", false);
+            return;
+        }
+        // The shape of the statement as logged, as a statement record's: never its text, and never the message.
+        var statement = BeforeNote(r.Statement, out var cut);
+        var shape = PgCommand.StartsStatement(statement) ? PgStatementShape.Read(statement, cut) : null;
+        if (shape == null)
+        {
+            Count("refusal_unread");
+            _refusals.Add(r, code, "", "", cut);
+            return;
+        }
+        var longer = shape.Length > PgAuditGroups.MaxShapeChars;
+        _refusals.Add(r, code, longer ? shape[..PgAuditGroups.MaxShapeChars] : shape, PgCommand.Of(statement), cut || longer);
+    }
 
     /// <summary>
     /// A statement record's shape (<see cref="PgStatementShape"/>) and command, or null, the reason counted, when it is not
@@ -534,6 +573,7 @@ public sealed class PgWindowReader
     public void WriteCounts()
     {
         _audit.Finish();
+        _refusals.Finish();
         if (_audit.UnreadStatements > 0)
         {
             _counted["audit_unread"] = _audit.UnreadStatements;
@@ -547,6 +587,10 @@ public sealed class PgWindowReader
             ["audit_overflow"] = _audit.OverflowLines,
             ["audit_shapeless"] = _audit.ShapelessLines,
             ["audit_late"] = _audit.LateLines,
+            ["refusals"] = _refusals.Records,
+            ["refusal_rows"] = _refusalRows,
+            ["refusal_overflow"] = _refusals.OverflowRecords,
+            ["refusal_late"] = _refusals.LateRecords,
             ["log_bytes"] = _logBytes,
             ["out_of_window"] = _outOfWindow,
             ["unreadable"] = _unreadable + _malformed,
@@ -764,6 +808,45 @@ public sealed class PgWindowReader
         w.WriteEndObject();
         _sink.EndRow();
         _auditRows++;
+    }
+
+    /// <summary>
+    /// One row per minute group of refused statements: the first one's session, level ERROR, the SQLSTATE, the command and
+    /// the shape in the detail column as a statement record's, an empty message, and how many statements. The row of a
+    /// minute's overflow keeps only its code and count: its class is <see cref="MinuteAggregator.Other"/>.
+    /// </summary>
+    private void WriteRefusal(MinuteGroup g)
+    {
+        var l = g.Labels;
+        var w = _sink.Writer;
+        w.WriteStartObject();
+        w.WriteString("instance"u8, _instance);
+        RowSink.Time(w, "ts"u8, g.FirstMicros);
+        w.WriteNumber("pid"u8, g.IsOther ? 0 : int.Parse(l[PgRefusals.Pid], CultureInfo.InvariantCulture));
+        w.WriteString("user"u8, g.IsOther ? "" : l[PgRefusals.User]);
+        w.WriteString("database"u8, g.IsOther ? "" : l[PgRefusals.Database]);
+        w.WriteString("remote_host"u8, g.IsOther ? "" : l[PgRefusals.RemoteHost]);
+        w.WriteString("remote_port"u8, g.IsOther ? "" : l[PgRefusals.RemotePort]);
+        w.WriteString("level"u8, "ERROR");
+        w.WriteString("sql_state"u8, PgRefusals.InsufficientPrivilege);
+        if (g.IsOther || l[PgRefusals.App] == PgAuditGroups.NoApp)
+        {
+            w.WriteNull("application_name"u8);
+        }
+        else
+        {
+            w.WriteString("application_name"u8, l[PgRefusals.App]);
+        }
+        w.WriteString("session_id"u8, g.IsOther ? "" : l[PgRefusals.SessionId]);
+        w.WriteString("message"u8, "");
+        w.WriteString("detail"u8, g.IsOther ? "" : l[PgRefusals.Shape]);
+        w.WriteString("command"u8, g.IsOther ? "" : l[PgRefusals.Command]);
+        w.WriteString("format"u8, g.IsOther ? "" : l[PgRefusals.Format]);
+        w.WriteBoolean("truncated"u8, !g.IsOther && l[PgRefusals.Truncated].Length > 0);
+        WriteAuditColumns(w, g.IsOther ? MinuteAggregator.Other : "", Array.Empty<string>(), g.Count);
+        w.WriteEndObject();
+        _sink.EndRow();
+        _refusalRows++;
     }
 
     /// <summary>pgaudit's class ('' when the row is no pgaudit statement), the objects it names, and the statements it stands for.</summary>

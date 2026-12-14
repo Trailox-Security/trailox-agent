@@ -235,6 +235,13 @@ internal static class PgFixtures
     public static string AzureBoth(string name, string extension) =>
         Path.Combine(Root(), "tests", "Trailox.Agent.Tests", "Fixtures", $"pg-azure-la-{name}.{extension}");
 
+    /// <summary>
+    /// Sixteen statements that fail, measured on PostgreSQL 17 (<c>log</c>: stderr with the default RDS prefix, which
+    /// carries no SQLSTATE; <c>csv</c>: csvlog; <c>json</c>: jsonlog): eight refused for want of a privilege, the rest
+    /// other errors. Each typed value is TV and the case's number.
+    /// </summary>
+    public static string Errors(string extension) => Path.Combine(Root(), "tests", "Trailox.Agent.Tests", "Fixtures", $"pg-errors.{extension}");
+
     private static string Root()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

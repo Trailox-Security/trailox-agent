@@ -934,7 +934,9 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   reaches that table only; without `query/read` it is refused), or Log Analytics Reader. Every query sends
   `Cache-Control: no-cache`: Azure answers repeated text from a cache for about 2 minutes (measured). The table is `options.azure_log_table` (`PGSQLServerLogs` or `AzureDiagnostics`), else the one
   the probe found the server's rows in, `PGSQLServerLogs` first. Each row is made the download's line: its `Message`
-  as JSON string content, then `Detail`, `DetailLog`, `Context` and `Statement` as `","detail": "...` and so on, so
+  as JSON string content, then `Detail`, `DetailLog`, `Context` and `Statement` as `","detail": "...` and so on (from 1.31.0 also `SqlErrorCode`, the
+  record's SQLSTATE, which the download's lines do not carry, and which a storage account's or an event hub's record
+  carries as `sqlerrcode`), so
   one parser reads both sources (measured: the same stretch read from both gives every Log Analytics row as a
   download line, to the character; the download also holds Azure's own `[Microsoft Entra]`, `[pg-availability]` and
   `pg_qs` lines). An answer past 500,000 rows or about 64 MB comes back 200 with a `PartialError`: the page is asked
@@ -1074,9 +1076,11 @@ these, by its level and the start of its message (English messages only):
 | failure | any `FATAL` or `PANIC`, with its `DETAIL` |
 | DDL | `LOG` `statement: ...` (the simple protocol) and `execute <name>: ...` (the extended protocol): the DDL at `log_statement = ddl`, and with `mod` or `all` the other statements the server logs |
 | pgaudit (from 1.14.0) | `LOG` `AUDIT: ...` of class `READ` or `WRITE`, grouped per minute (below) |
+| refusal (from 1.31.0) | `ERROR` with SQLSTATE `42501` (insufficient privilege), as its statement's shape, grouped per minute (below) |
 
-Every other record is counted, not shipped. A record's `STATEMENT` is never shipped, nor the `DETAIL` of a DDL
-record (its parameters).
+Every other record is counted, not shipped. From 1.31.0 every other `ERROR` counts per SQLSTATE class
+(`counted.error_23` for a `23505`), or in `counted.error` when its code is not known. A record's `STATEMENT` is never
+shipped as written, nor the `DETAIL` of a DDL record (its parameters).
 
 **Statement text (from 1.29.0).** No statement leaves as typed, with `storeRawQueryText` true or false: a
 `statement:` or `execute <name>:` record ships an empty `message`, its `command` and its shape (`detail`); a pgaudit
@@ -1177,6 +1181,26 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 - Past 10,000 groups in one minute, that minute's further statements go into one row whose `audit_class` is
   `__other__`, with only its count.
 
+**Refused statements (from 1.31.0).** A statement the server refused for want of a privilege (`ERROR`, SQLSTATE
+`42501`: `permission denied for table t`, `must be owner of table t`, a row-level security policy) ships as its shape,
+grouped per minute.
+- The code is read from the log where the log carries one: csvlog, jsonlog, a prefix with `%e`, Azure's Log Analytics.
+  Where it does not (Amazon RDS's prefix, Azure's `%t-%c-`), a server that writes English gives 42501 to a message that
+  starts as PostgreSQL's messages for that code do, when no `CONTEXT` follows it or the `CONTEXT`'s first line is the
+  server's own: `SQL statement "..."` (a statement a function ran) or a bound statement's parameters. A function can
+  write the same text with `RAISE`, and then the function's own line is first: such a record is not taken.
+- A row carries no message, `DETAIL`, `HINT` or `CONTEXT`. A refusal's message names only the object, but other
+  errors quote what was typed; a `CONTEXT` can hold a function's statement and, with
+  `log_parameter_max_length_on_error`, a statement's bound values. A row carries `level` `ERROR`, `sql_state`
+  `42501`, and, as a `statement:` record does, the shape of the record's `STATEMENT` as `detail` and its `command`
+  (**Statement text**, above). A record with no `STATEMENT` (`log_min_error_statement` above `error`), or whose
+  `STATEMENT` is not read as one statement (counted in `counted.refusal_unread`), groups with an empty shape and command.
+- Refusals are grouped per minute by (user, database, client address, application, session, pid, command, shape),
+  one row per group: the group's first refusal, with `event_count` refusals. Past 10,000 groups in one minute, that
+  minute's further refusals go into one row whose `audit_class` is `__other__`, with only its count.
+- In a `DO` block or a function, the `STATEMENT` is the statement the client sent, so the shape may not name the
+  object refused.
+
 | stream | rows | columns |
 |---|---|---|
 | `pg_log` | a shipped record or pgaudit group; and per instance one count row, `level` = `summary` | `instance`, `ts`, `pid`, `user`, `database`, `remote_host`, `remote_port`, `level`, `sql_state`, `application_name`, `session_id`, `message`, `detail`, `command`, `format`, `truncated`, and from 1.14.0 `audit_class`, `objects`, `event_count` |
@@ -1221,7 +1245,10 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
   `azure_event_hub`. From 1.24.0, `counted.entra_unverified`
   (Azure's Microsoft Entra lines that could not be told to be Azure's, above). From 1.29.0, `counted.statement_unread`,
   `counted.statement_context` and `counted.audit_unread` (**Statement text**, above); and a stderr line that is no
-  record's own counts in `unreadable`.
+  record's own counts in `unreadable`. From 1.31.0, `refusals` (refused statements taken), `refusal_rows`,
+  `refusal_overflow` (refusals in an `__other__` row), `refusal_late` (refusals of a minute already shipped, which
+  open a second row for it), `counted.refusal_unread`, and the other errors per class (`counted.error_23`,
+  `counted.error`) in place of `counted.other`.
 - `pg_stat_snapshot`: the statement follows the version of the extension installed in `options.database`, not
   the server's (a major upgrade keeps the old version until `ALTER EXTENSION pg_stat_statements UPDATE`): before
   1.9 (PostgreSQL 13) `toplevel`, `dealloc` and `stats_reset` are null, and before 1.8 `total_exec_time` is read

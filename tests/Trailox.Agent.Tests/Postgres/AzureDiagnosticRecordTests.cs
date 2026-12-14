@@ -59,6 +59,55 @@ public class AzureDiagnosticRecordTests
         }), row!.Line());
     }
 
+    /// <summary>
+    /// A record's <c>sqlerrcode</c> is the SQLSTATE Log Analytics keeps as <c>SqlErrorCode</c> (measured: the same value,
+    /// record for record): it reaches the record as its code. A refusal is then known by its code, not only by an English
+    /// message, and every other error counts in its class.
+    /// </summary>
+    [Theory]
+    [InlineData("ERROR:  permission denied for table cards", "42501")]
+    [InlineData("ERROR:  relation \"shop.cardz\" does not exist at character 17", "42P01")]
+    public void A_records_sqlerrcode_reaches_the_record_as_its_sqlstate(string text, string sqlState)
+    {
+        var json = "{\"time\":\"2026-01-20T10:10:01.000Z\",\"resourceId\":\"" + Id + "\",\"category\":\"PostgreSQLLogs\",\"properties\":{"
+            + "\"message\":" + JsonSerializer.Serialize("2026-01-20 10:10:01 UTC-696f5a3d.20d-" + text) + ","
+            + "\"statement\":\"SELECT pan FROM shop.cards\",\"sqlerrcode\":\"" + sqlState + "\",\"errorLevel\":\"ERROR\",\"processId\":525}}";
+        Assert.Equal(AzureDiagnosticRecord.Kind.Row, AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(json), Id, out var row));
+        var parser = new PrefixLogParser(PgLineFormat.Of("%t-%c-"), azureFile: true);
+        var done = new List<PgLogRecord>();
+
+        parser.Feed(row!.Line(), done);
+        parser.Finish(done);
+
+        var r = Assert.Single(done);
+        Assert.Equal("ERROR", r.Level);
+        Assert.Equal(sqlState, r.SqlState);
+        Assert.Equal("SELECT pan FROM shop.cards", r.Statement);
+    }
+
+    /// <summary>A Log Analytics row with a SQLSTATE and the same record in a blob or a hub make the same line.</summary>
+    [Fact]
+    public void A_record_with_a_sqlstate_makes_the_line_its_log_analytics_row_makes()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"tables":[{"name":"PrimaryResult","columns":[{"name":"TimeGenerated","type":"datetime"},{"name":"_ItemId","type":"string"},
+            {"name":"Message","type":"string"},{"name":"Statement","type":"string"},{"name":"DetailLog","type":"string"},
+            {"name":"Detail","type":"string"},{"name":"Context","type":"string"},{"name":"SqlErrorCode","type":"string"}],"rows":[
+            ["2026-01-20T10:10:01Z","00000001-0000-1000-8000-000000000000","2026-01-20 10:10:01 UTC-696f5a3d.20d-ERROR:  permission denied for table cards","SELECT pan FROM shop.cards","","","","42501"],
+            ["2026-01-20T10:10:02Z","00000002-0000-1000-8000-000000000000","2026-01-20 10:10:02 UTC-696f5a3d.20d-LOG:  checkpoint starting: time","","","","","00000"]]}]}
+            """);
+        var rows = ArmLogAnalyticsQuery.Page(doc, 0).Rows;
+
+        foreach (var la in rows)
+        {
+            var record = AzureRecords.Record(la, Id);
+            Assert.Contains("\"sqlerrcode\":", record);
+            Assert.Equal(AzureDiagnosticRecord.Kind.Row, AzureDiagnosticRecord.Read(Encoding.UTF8.GetBytes(record), Id, out var made));
+            Assert.Equal(la.Line(), made!.Line());
+        }
+        Assert.Equal(2, rows.Count);
+    }
+
     /// <summary>🔴 A separator written in a statement stays the statement's text: it cannot forge a field.</summary>
     [Fact]
     public void A_statements_own_text_forges_no_field()
@@ -162,7 +211,8 @@ internal static class AzureRecords
             w.WriteString("message", row.Message);
             foreach (var f in row.Fields.Where(f => f.Value.Length > 0))
             {
-                w.WriteString(f.Name, f.Value);
+                // Azure writes the SQLSTATE as sqlerrcode, which a Log Analytics row calls SqlErrorCode.
+                w.WriteString(f.Name == PgAzureLine.SqlState ? "sqlerrcode" : f.Name, f.Value);
             }
             w.WriteEndObject();
             w.WriteEndObject();
