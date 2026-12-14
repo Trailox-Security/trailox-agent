@@ -510,14 +510,14 @@ read-only into the agent.
   storage account (category `PostgreSQLLogs`; Azure writes them to container `insights-logs-postgresqllogs`, one append
   blob an hour for each server): nothing new on the server. Each blob line is the record Log Analytics holds as a row,
   and the agent makes it the same line (measured: the same hours read from both held the same records). Records reach
-  their blob about once a minute, 1 to 2½ minutes after they are written, so a window is read once a record a minute
-  past its end is there. The agent's Azure identity needs Storage Blob Data Reader on the container (or the account),
+  their blob about once a minute, 1 to 2½ minutes after they are written, so a window is read once the server's first
+  record after it was written 3 minutes ago, in whichever hour's blob it is. The agent's Azure identity needs Storage Blob Data Reader on the container (or the account),
   and the account's network rules must let the agent in. The role reads every blob in the container, every server's
   that sends there; the agent reads only the server's own records. It cannot write, delete or lease a blob, so it takes
   nothing from another reader of the same blobs. The account keeps the blobs for its lifecycle rules, or for good
   without one, so a window can be read as far back as they go. ⚠ The lines a server writes just before it stops reach
-  the account only when it starts again: a window whose end has no record after it waits for them, and an older one
-  fails with what to check.
+  the account only when it starts again: a window that ended within the hour with no record after it waits, and an
+  older one fails with what to check, and is read when it is asked for again after the server starts.
 - **Azure read replicas** (from 1.25.0): a read replica is a server of its own, with its own address and its own log.
   The reads, sign-ins and schema changes clients make on it, through its own name or a virtual endpoint's `.reader.`
   address, are written to the replica's log only, so a source of the primary alone does not see them. List each replica

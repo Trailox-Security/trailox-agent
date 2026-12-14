@@ -242,12 +242,15 @@ public class AzureStorageLogsTests
     }
 
     /// <summary>
-    /// A line reaches its blob about 1 to 2½ minutes after it is written, a minute's records in one append, in order: a
-    /// recent window is read once a record a minute past its end is there. The traffic fixture's newest record is 15:39:59.
+    /// A line reaches its blob about 1 to 2½ minutes after it is written: a window is read once the server's first
+    /// record after it was written 3 minutes ago. The traffic fixture's first record from 15:36 is 15:36:03.4, from
+    /// 15:39:30 it is 15:39:31.5, and its newest is 15:39:55.5.
     /// </summary>
     [Theory]
     [InlineData("2026-01-15 15:32:00", "2026-01-15 15:36:00", "2026-01-15 15:45:00", true)]
-    [InlineData("2026-01-15 15:34:00", "2026-01-15 15:39:30", "2026-01-15 15:45:00", false)]
+    [InlineData("2026-01-15 15:34:00", "2026-01-15 15:39:30", "2026-01-15 15:42:00", false)]
+    [InlineData("2026-01-15 15:34:00", "2026-01-15 15:39:30", "2026-01-15 15:42:40", true)]
+    [InlineData("2026-01-15 15:35:00", "2026-01-15 15:40:00", "2026-01-15 15:45:00", false)]
     [InlineData("2026-01-15 15:32:00", "2026-01-15 15:36:00", "2026-01-15 16:37:00", true)]
     public async Task A_recent_window_waits_for_a_record_past_its_end(string from, string to, string now, bool read)
     {
@@ -284,28 +287,65 @@ public class AzureStorageLogsTests
 
     /// <summary>
     /// 🔴 Lines written just before a server stops reach the storage account only when it starts again, and land in the
-    ///    blob of their own, older hour, after the lines before them (measured: 20 hours late). The window is read once
-    ///    a record after it exists, and then holds them.
+    ///    blob of their own, older hour, after the lines before them (measured: 20 hours late). Whether they land before
+    ///    or after the first record written after the restart is not measured: the window waits until that record was
+    ///    written 3 minutes ago, and then holds every line of it.
     /// </summary>
     [Fact]
     public async Task Lines_written_before_a_stop_are_read_once_they_land_in_their_own_hour()
     {
         var rows = AzureRecords.FixtureRows("traffic");
+        var window = Window("2026-01-15 15:37:00", "2026-01-15 15:39:00");
+        var whole = await ShippedAsync(new PgSource(Endpoint(), utcNow: () => Later, storage: BlobsOf(rows)), "2026-01-15 15:37:00", "2026-01-15 15:39:00");
         var cut = Micros("2026-01-15 15:38:00");
         var blobs = BlobsOf(rows.Where(r => r.Micros < cut));
-        var window = Window("2026-01-15 15:37:00", "2026-01-15 15:39:00");
         var stopped = new PgSource(Endpoint(), utcNow: () => At("2026-01-16 08:00:00"), storage: blobs);
 
-        await Assert.ThrowsAsync<SourceException>(async () => await RowsAsync((await stopped.OpenAsync(window, CancellationToken.None))!));
+        var refused = await Assert.ThrowsAsync<SourceException>(async () => await RowsAsync((await stopped.OpenAsync(window, CancellationToken.None))!));
+        Assert.False(refused.NotYetPublished);
 
-        BlobsOf(rows.Where(r => r.Micros >= cut), into: blobs);
+        // The first record after the restart has landed, and the lines from before the stop not yet.
         var restart = rows[0] with { Ticks = new DateTime(2026, 1, 16, 9, 2, 0, DateTimeKind.Utc).Ticks };
         BlobsOf(new[] { restart }, into: blobs);
-        var started = new PgSource(Endpoint(), utcNow: () => At("2026-01-16 09:30:00"), storage: blobs);
+        var justStarted = new PgSource(Endpoint(), utcNow: () => At("2026-01-16 09:03:00"), storage: blobs);
 
-        var shipped = await RowsAsync((await started.OpenAsync(window, CancellationToken.None))!);
+        var waiting = await Assert.ThrowsAsync<SourceException>(async () => await RowsAsync((await justStarted.OpenAsync(window, CancellationToken.None))!));
+        Assert.True(waiting.NotYetPublished);
 
-        Assert.Contains(shipped, r => S(r, "level") != "summary" && S(r, "ts").StartsWith("2026-01-15T15:38", StringComparison.Ordinal));
+        BlobsOf(rows.Where(r => r.Micros >= cut), into: blobs);
+        var started = new PgSource(Endpoint(), utcNow: () => At("2026-01-16 09:05:01"), storage: blobs);
+
+        var shipped = await ShippedAsync(started, "2026-01-15 15:37:00", "2026-01-15 15:39:00");
+
+        Assert.Contains(shipped, r => S(r, "ts").StartsWith("2026-01-15T15:38", StringComparison.Ordinal));
+        Assert.Equal(whole.Select(r => r.GetRawText()), shipped.Select(r => r.GetRawText()));
+    }
+
+    /// <summary>
+    /// 🔴 A RECORD IN A LATER HOUR'S BLOB SAYS NOTHING OF AN EARLIER BLOB'S LAST APPEND: an hour's blob took its last
+    ///    append up to 125 s after the hour, and the next hour's first record can land before it (measured margins of
+    ///    seconds). The window waits until its first record after it was written 3 minutes ago, in whichever blob.
+    ///    Here the 15:00 blob's last minute lands after a record of 16:01:05 has reached the 16:00 blob.
+    /// </summary>
+    [Fact]
+    public async Task A_window_ending_on_the_hour_waits_for_the_earlier_blobs_last_append()
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        var cut = Micros("2026-01-15 15:39:00");
+        var blobs = BlobsOf(rows.Where(r => r.Micros < cut));
+        BlobsOf(new[] { rows[0] with { Ticks = new DateTime(2026, 1, 15, 16, 1, 5, DateTimeKind.Utc).Ticks } }, into: blobs);
+        var early = new PgSource(Endpoint(), utcNow: () => At("2026-01-15 16:02:00"), storage: blobs);
+
+        var waiting = await Assert.ThrowsAsync<SourceException>(async () =>
+            await RowsAsync((await early.OpenAsync(Window("2026-01-15 15:35:00", "2026-01-15 16:00:00"), CancellationToken.None))!));
+        Assert.True(waiting.NotYetPublished);
+
+        BlobsOf(rows.Where(r => r.Micros >= cut), into: blobs);
+        var settled = new PgSource(Endpoint(), utcNow: () => At("2026-01-15 16:04:06"), storage: blobs);
+
+        var shipped = await ShippedAsync(settled, "2026-01-15 15:35:00", "2026-01-15 16:00:00");
+
+        Assert.Contains(shipped, r => S(r, "ts").StartsWith("2026-01-15T15:39", StringComparison.Ordinal));
     }
 
     /// <summary>A record of another server in the blob is not this server's log: not read, and not counted as unreadable.</summary>
@@ -348,9 +388,12 @@ public class AzureStorageLogsTests
         Assert.Equal(1, reader.Stats.Unreadable);
     }
 
-    /// <summary>The oldest blob kept is the first of the server's names: one list of one name.</summary>
+    /// <summary>
+    /// The oldest kept is the first record of the server's first blob: one list of one name, and one read. A window
+    /// before it, in the same hour, is before the log, not an empty window.
+    /// </summary>
     [Fact]
-    public async Task The_oldest_kept_is_the_hour_of_the_servers_first_blob()
+    public async Task The_oldest_kept_is_the_servers_first_record()
     {
         var blobs = BlobsOf(AzureRecords.FixtureRows("traffic").Concat(AzureRecords.FixtureRows("odd")));
         // A replica's name begins with the primary's: its blobs, an hour older, are not the primary's.
@@ -359,8 +402,47 @@ public class AzureStorageLogsTests
 
         var oldest = await Reader(blobs).OldestMicrosAsync(CancellationToken.None);
 
-        Assert.Equal(Micros("2026-01-15 15:00:00"), oldest);
+        Assert.Equal(Micros("2026-01-15 15:30:02.282"), oldest);
         Assert.Equal((Prefix + "/y=", 1), blobs.Lists.Single());
+        Assert.Equal(1, blobs.Reads);
+    }
+
+    /// <summary>
+    /// A name whose hour is written in other digits (Unicode has many) is no hour: it is passed over, never a failure of
+    /// every read of the server.
+    /// </summary>
+    [Fact]
+    public async Task A_name_in_other_digits_is_no_hour_and_is_passed_over()
+    {
+        var planted = Prefix + "/y=\u0662\u0660\u0662\u0666/m=01/d=15/h=15/m=00/PT1H.json";
+        var rows = AzureRecords.FixtureRows("traffic");
+        var expected = await LinesAsync(Reader(BlobsOf(rows)), "2026-01-15 15:33:00", "2026-01-15 15:35:00");
+        var blobs = BlobsOf(rows);
+        blobs.Append(planted, AzureRecords.Record(rows[0], Id) + "\n");
+
+        Assert.Null(AzureStorageNames.HourMicros(planted));
+        Assert.Equal(expected, await LinesAsync(Reader(blobs), "2026-01-15 15:33:00", "2026-01-15 15:35:00"));
+    }
+
+    /// <summary>
+    /// The first record at or after a time, in whichever blob it is, however long the records are (here each is longer
+    /// than the probe and some longer than a range): the one fact the readiness rule reads.
+    /// </summary>
+    [Theory]
+    [InlineData("2026-01-15 15:36:00", "2026-01-15 15:36:03.436")]
+    [InlineData("2026-01-15 15:39:55.600", "2026-01-16 09:02:00")]
+    [InlineData("2026-01-16 09:02:00.001", null)]
+    public async Task The_first_record_after_a_time_is_found_in_any_blob(string after, string? found)
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        var padded = rows.Select(r => r with { Message = r.Message + new string('x', 700) }).ToList();
+        var blobs = BlobsOf(padded);
+        BlobsOf(new[] { padded[0] with { Ticks = new DateTime(2026, 1, 16, 9, 2, 0, DateTimeKind.Utc).Ticks } }, into: blobs);
+
+        var first = await Reader(blobs, probeBytes: 256, chunkBytes: 512, now: At("2026-01-20 00:00:00"))
+            .FirstRecordAtOrAfterAsync(Micros(after), CancellationToken.None);
+
+        Assert.Equal(found == null ? null : Micros(found), first);
     }
 
     [Fact]
@@ -576,7 +658,7 @@ public class AzureStorageLogsTests
 
         var (instances, checks) = await source.AzureLogReportAsync(CancellationToken.None);
 
-        Assert.Equal(Micros("2026-01-15 15:00:00"), instances.Single().OldestLogMicros);
+        Assert.Equal(Micros("2026-01-15 15:30:02.282"), instances.Single().OldestLogMicros);
         var check = checks.Single();
         Assert.Equal(("storage_logs", "ok"), (check.Name, check.Status));
         Assert.Contains("2 hourly blobs", check.Message);

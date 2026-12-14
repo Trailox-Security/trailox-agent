@@ -949,9 +949,9 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
 
   | call | when |
   |---|---|
-  | `GET https://{azure_storage_account}.blob.core.windows.net/{azure_storage_container}?restype=container&comp=list&prefix={a day's or a month's names}&maxresults=...`, then each `NextMarker` | the probe (the last day's blobs, and the server's first blob for the oldest hour kept); each `pg_log` task, once a day of the window |
-  | the same list, the day of the window's end, then the day after, then a month at a time up to now | a window: until a blob of a later hour that holds something, or a record that late at the end of its own hour's blob, is found |
-  | `GET` of a blob with `x-ms-range`, 64 KB | to find where a window begins in a blob that starts before it: the blob is halved on the times of its records; and on the end of the hour's blob, to see whether a record past the window is there |
+  | `GET https://{azure_storage_account}.blob.core.windows.net/{azure_storage_container}?restype=container&comp=list&prefix={a day's or a month's names}&maxresults=...`, then each `NextMarker` | the probe (the last day's blobs, and the server's first blob for the oldest record kept); each `pg_log` task, once a day of the window |
+  | the same list, the day of the window's end, then the day after, then a month at a time up to now | a window: until the server's first record at or after its end is found |
+  | `GET` of a blob with `x-ms-range`, 64 KB | to find where a window begins in a blob that starts before it: the blob is halved on the times of its records; from there, or from a later blob's start, the first record at or after the window's end; and the start of the server's first blob, for the probe's oldest record |
   | `GET` of a blob with `x-ms-range`, 4 MB | from that offset, until a record 5 s past the window's end |
 
   Every call carries `x-ms-version: 2023-11-03`. The identity needs Storage Blob Data Reader on the container or the
@@ -964,12 +964,15 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   `","detail": "...` and so on (measured: the same 5 hours read from the blobs and from Log Analytics held the same
   5,976 records). A record is filed in the blob of its own hour, by its own time to the millisecond. Records come in
   appends about once a minute, each with about the minute before: a line reached its blob 67 to 145 s after it was
-  written (40 appends, measured), and an hour's blob took its last append 1 to 2 minutes after the hour. A window
-  that ended within the hour fails with `not_yet_published` until a record a minute past its end is there; an older
-  one needs a record at or after its end, or it fails, naming the account: the platform's own sign-ins write records
-  every minute, so none means the server is stopped or nothing sends its log there. ⚠ The lines a server writes just
-  before it stops reach the account when it starts again, in the blob of their own hour, after the lines before them
-  (measured: 20 hours late). A 429, 500 or 503 is sent again after its `Retry-After` (else 2, 4, 8 s), 3 times. Blob
+  written (40 appends, measured), and an hour's blob took its last append 1 to 2 minutes after the hour. A window is
+  read once the server's first record at or after its end was written 3 minutes ago, in whichever blob it is: every
+  line written before that record has arrived by then, and the rule does not rest on the order of two blobs' appends.
+  Until then the window fails with `not_yet_published`. With no record after it, a window that ended within the hour
+  fails so too; an older one fails, naming the account: the platform's own sign-ins write records every minute, so
+  none means the server is stopped or nothing sends its log there. ⚠ The lines a server writes just before it stops
+  reach the account when it starts again, in the blob of their own hour, after the lines before them (measured: 20
+  hours late); whether before or after the first record after the restart is not measured, which the 3 minutes cover.
+  `oldestLogMicros` is the time of the server's first record kept. A 429, 500 or 503 is sent again after its `Retry-After` (else 2, 4, 8 s), 3 times. Blob
   reads are paced to 4 a second (2 for a window that ended more than an hour ago) and give `files` (the blobs read)
   and `bytes`.
 - `file`, a self-managed server: the directory `options.log_directory`, mounted read-only. Only `.json` files are
@@ -1261,7 +1264,7 @@ the first group, or why no token could be had), `role`, `logging`, `lc_messages`
 `log_files` (for `azure_files`, the files listed and the oldest), `log_analytics` (for `azure_log_analytics`, the
 server's rows in the last day and the oldest kept: a failure with none, a warning when another table also holds them),
 from 1.30.0 `storage_logs` (for `azure_storage`, the server's hourly blobs in the last day, the newest write and the
-oldest hour kept: a failure with none, or with no write for an hour),
+oldest record kept: a failure with none, or with no write for an hour),
 and from 1.21.0 `log_line_prefix` (the prefix, and
 which of `%u`, `%c` and `%p` it lacks; in 1.21.0 a warning when it is not a prefix the agent reads stderr lines of;
 from 1.22.0 `ok` when a line's user can be found, a warning when none of the three is there or `%a` comes before

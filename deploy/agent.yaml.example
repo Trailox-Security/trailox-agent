@@ -165,7 +165,7 @@ endpoints:
   #     # azure_log_table: AzureDiagnostics                         # only for the legacy table; default: where the rows are
   #
   # The same server when a diagnostic setting already sends its PostgreSQLLogs to a storage account (agent 1.30.0 or
-  # later): the agent reads those blobs (1 to 2½ minutes behind), as far back as the account keeps them. It needs
+  # later): the agent reads those blobs (3 to 4 minutes behind), as far back as the account keeps them. It needs
   # Storage Blob Data Reader on the container (or the account), and the account's network rules must let it in.
   # - alias: orders-azure-storage
   #   engine: postgres

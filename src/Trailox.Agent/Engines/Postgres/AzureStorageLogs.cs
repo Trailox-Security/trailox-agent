@@ -41,7 +41,11 @@ public static class AzureStorageNames
 {
     public const string DefaultContainer = "insights-logs-postgresqllogs";
 
-    private static readonly Regex Hourly = new(@"/y=(\d{4})/m=(\d{2})/d=(\d{2})/h=(\d{2})/m=00/PT1H\.json\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    /// <summary>
+    /// An hour's name. ⚠ [0-9], never \d: .NET's \d also matches other scripts' digits, which int.Parse refuses, and a
+    ///   blob named so by anyone who can write to the container would fail every read of the server.
+    /// </summary>
+    private static readonly Regex Hourly = new(@"/y=([0-9]{4})/m=([0-9]{2})/d=([0-9]{2})/h=([0-9]{2})/m=00/PT1H\.json\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>The names of a server's blobs begin with this, then <c>/y=</c>. A replica's begin with its own name.</summary>
     public static string ServerPrefix(string resourceId) => "resourceId=" + resourceId.ToUpperInvariant();
@@ -343,9 +347,29 @@ public sealed class AzureStorageLogReader : IAzureLog
 
     public AzureReadStats Stats { get; } = new();
 
-    /// <summary>The hour of the server's first blob: the account keeps them for its lifecycle rules, or for good.</summary>
-    public async Task<long?> OldestMicrosAsync(CancellationToken ct) =>
-        (await _blobs.ListAsync(_prefix + "/y=", 1, ct)).FirstOrDefault()?.HourMicros;
+    /// <summary>
+    /// The time of the server's first record kept, from its first blob: the account keeps them for its lifecycle rules,
+    /// or for good. Its hour when the blob's start holds no record of the server.
+    /// </summary>
+    public async Task<long?> OldestMicrosAsync(CancellationToken ct)
+    {
+        if ((await _blobs.ListAsync(_prefix + "/y=", 1, ct)).FirstOrDefault() is not { HourMicros: { } hour } blob)
+        {
+            return null;
+        }
+        if (blob.SizeBytes > 0)
+        {
+            var start = await ReadAsync(blob.Name, 0, (int)Math.Min(_probeBytes, blob.SizeBytes), ct);
+            foreach (var (from, length) in WholeLines(start, skipFirst: false, lastToo: start.Length == blob.SizeBytes))
+            {
+                if (AzureDiagnosticRecord.Read(start.AsMemory(from, length), _resourceId, out var row) == AzureDiagnosticRecord.Kind.Row)
+                {
+                    return row!.Micros;
+                }
+            }
+        }
+        return hour;
+    }
 
     /// <summary>The server's blobs whose hour ends in the last day, oldest first.</summary>
     public async Task<IReadOnlyList<AzureLogBlob>> LastDayAsync(CancellationToken ct)
@@ -357,32 +381,35 @@ public sealed class AzureStorageLogReader : IAzureLog
     }
 
     /// <summary>
-    /// Whether the server has a record at or after <paramref name="micros"/> in the account: a blob of a later hour that
-    /// holds something, or a record that late at the end of its own hour's blob. The day of that hour is listed first,
-    /// then the day after; past that, a month at a time up to now (a server stopped for days writes nothing).
+    /// The time of the server's first record at or after <paramref name="micros"/>, in whichever blob it is; null when the
+    /// account holds none. The blob of that hour is searched from where the time begins, then each later blob from its
+    /// start. The day of the hour is listed first, then the day after; past that, a month at a time up to now (a server
+    /// stopped for days writes nothing).
     /// </summary>
-    public async Task<bool> WrittenPastAsync(long micros, CancellationToken ct)
+    public async Task<long?> FirstRecordAtOrAfterAsync(long micros, CancellationToken ct)
     {
         var hour = micros / HourMicros * HourMicros;
         var now = Micros(_utcNow());
-        var checkedOwn = false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var prefix in PrefixesFrom(hour, now))
         {
-            var blobs = await _blobs.ListAsync(prefix, ListMax, ct);
-            if (blobs.Any(b => b.HourMicros > hour && b.SizeBytes > 0))
+            var blobs = (await _blobs.ListAsync(prefix, ListMax, ct))
+                .Where(b => b.HourMicros >= hour && b.SizeBytes > 0 && seen.Add(b.Name))
+                .OrderBy(b => b.Name, StringComparer.Ordinal)
+                .ToList();
+            foreach (var blob in blobs)
             {
-                return true;
-            }
-            if (!checkedOwn && blobs.FirstOrDefault(b => b.HourMicros == hour) is { SizeBytes: > 0 } own)
-            {
-                checkedOwn = true;
-                if (await LastRowMicrosAsync(own, ct) is { } last && last >= micros)
+                var offset = blob.HourMicros < micros ? await OffsetOfAsync(blob, micros, ct) : 0;
+                await foreach (var (kind, row) in RecordsFromAsync(blob.Name, offset, _probeBytes, ct))
                 {
-                    return true;
+                    if (kind == AzureDiagnosticRecord.Kind.Row && row!.Micros >= micros)
+                    {
+                        return row.Micros;
+                    }
                 }
             }
         }
-        return false;
+        return null;
     }
 
     private IEnumerable<string> PrefixesFrom(long hour, long now)
@@ -417,7 +444,7 @@ public sealed class AzureStorageLogReader : IAzureLog
         {
             Stats.Read(blob.Name);
             var offset = blob.HourMicros < fromMicros - margin ? await OffsetOfAsync(blob, fromMicros - margin, ct) : 0;
-            await foreach (var (kind, row) in RecordsFromAsync(blob.Name, offset, ct))
+            await foreach (var (kind, row) in RecordsFromAsync(blob.Name, offset, _chunkBytes, ct))
             {
                 if (kind == AzureDiagnosticRecord.Kind.Unreadable)
                 {
@@ -466,28 +493,6 @@ public sealed class AzureStorageLogReader : IAzureLog
         return lo;
     }
 
-    /// <summary>The time of the blob's last record of the server, from its end; a longer last record is read from further back.</summary>
-    private async Task<long?> LastRowMicrosAsync(AzureLogBlob blob, CancellationToken ct)
-    {
-        for (var probe = (long)_probeBytes; ; probe *= 4)
-        {
-            var offset = Math.Max(0, blob.SizeBytes - probe);
-            var tail = await ReadAsync(blob.Name, offset, (int)Math.Min(probe, blob.SizeBytes), ct);
-            long? last = null;
-            foreach (var (start, length) in WholeLines(tail, skipFirst: offset > 0, lastToo: true))
-            {
-                if (AzureDiagnosticRecord.Read(tail.AsMemory(start, length), _resourceId, out var row) == AzureDiagnosticRecord.Kind.Row)
-                {
-                    last = row!.Micros;
-                }
-            }
-            if (last != null || offset == 0 || probe >= _chunkBytes)
-            {
-                return last;
-            }
-        }
-    }
-
     /// <summary>The time of the first whole record of the server in a probe (its first line is a part of one).</summary>
     private long? FirstRowMicros(byte[] probe)
     {
@@ -528,15 +533,18 @@ public sealed class AzureStorageLogReader : IAzureLog
         }
     }
 
-    /// <summary>The blob's records from <paramref name="offset"/>, in ranges; past 0, the first (partial) line is left out.</summary>
+    /// <summary>
+    /// The blob's records from <paramref name="offset"/>, in ranges of <paramref name="rangeBytes"/>; past 0, the first
+    /// (partial) line is left out. A record longer than a range is joined across ranges.
+    /// </summary>
     private async IAsyncEnumerable<(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row)> RecordsFromAsync(string name, long offset,
-        [EnumeratorCancellation] CancellationToken ct)
+        int rangeBytes, [EnumeratorCancellation] CancellationToken ct)
     {
         var pending = Array.Empty<byte>();
         var skip = offset > 0;
         while (true)
         {
-            var chunk = await ReadAsync(name, offset, _chunkBytes, ct);
+            var chunk = await ReadAsync(name, offset, rangeBytes, ct);
             offset += chunk.Length;
             var data = pending.Length == 0 ? chunk : Concat(pending, chunk);
             var start = 0;
@@ -556,7 +564,7 @@ public sealed class AzureStorageLogReader : IAzureLog
                 }
             }
             pending = data.AsSpan(start).ToArray();
-            if (chunk.Length < _chunkBytes)
+            if (chunk.Length < rangeBytes)
             {
                 // The end of the blob. Every append ends in a newline (measured), so what is left is a record cut off
                 // where a list or read stopped, or nothing.

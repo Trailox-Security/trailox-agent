@@ -453,25 +453,27 @@ public sealed class PgSource : IEngineSource
         window.WriteCounts();
     }
 
-    /// <summary>A window older than this needs only some record of the server after it: every record of it has arrived.</summary>
+    /// <summary>A window older than this with no record of the server after it fails: the server stopped, or its log goes elsewhere.</summary>
     internal static readonly TimeSpan StorageSettled = TimeSpan.FromHours(1);
 
     /// <summary>
-    /// How far past a window a record must be in its blob before the window is read. Appends come about once a minute,
-    /// in order, each with about the minute before: a line reached its blob 67 to 145 s after it was written (40
-    /// appends, measured), and a record a minute past the end is past every record of the window.
+    /// How long ago the server's first record after a window must have been written before the window is read. A line
+    /// reached its blob 67 to 145 s after it was written (40 appends, measured), and an hour's blob took its last append
+    /// up to 125 s after the hour: once a record after the window is 3 minutes old, every line written before it has
+    /// arrived, in whichever blob, and the proof does not rest on the order of two blobs' appends.
     /// </summary>
-    internal const long StorageArrivalMicros = 60_000_000;
+    internal const long StorageSettleMicros = 180_000_000;
 
     /// <summary>
-    /// One window of the server's blobs in a storage account. A recent window waits until a record
-    /// <see cref="StorageArrivalMicros"/> past its end is there; an older one needs a record at or after its end.
+    /// One window of the server's blobs in a storage account, read once the server's first record after it was written
+    /// <see cref="StorageSettleMicros"/> ago.
     /// </summary>
     /// <remarks>
     /// 🔴 No record after a window is never read as an empty window: on Azure the platform's own sign-ins write records
-    ///    every minute, so none means the server is stopped or nothing sends its log there any more. The window fails and
-    ///    says so. The lines written just before a stop come when the server starts again (measured: 20 hours late), and
-    ///    the window is read then.
+    ///    every minute, so none means the server is stopped or nothing sends its log there any more. A window that ended
+    ///    within <see cref="StorageSettled"/> waits; an older one fails and says so. The lines written just before a stop
+    ///    come when the server starts again (measured: 20 hours late), into their own hour's blob; whether before or after
+    ///    the first record after the restart is not measured, so that record too must be 3 minutes old.
     /// </remarks>
     private async Task StorageWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, double callsPerSecond, AzurePrimaryCopy? copy,
         CancellationToken ct)
@@ -481,14 +483,18 @@ public sealed class PgSource : IEngineSource
             Prefix(AzureDefaultPrefix);
         }
         var reader = StorageReader(instance, callsPerSecond);
-        var recent = _utcNow() - FromMicros(task.EndMicros) < StorageSettled;
-        if (!await reader.WrittenPastAsync(task.EndMicros + (recent ? StorageArrivalMicros : 0), ct))
+        var now = _utcNow();
+        var recent = now - FromMicros(task.EndMicros) < StorageSettled;
+        var after = await reader.FirstRecordAtOrAfterAsync(task.EndMicros, ct);
+        if ((after == null && recent) || (after is { } written && now < FromMicros(written + StorageSettleMicros)))
         {
-            throw recent
-                ? new SourceException($"storage account {_storageAccount} has not received the whole window of {instance.Id} yet") { NotYetPublished = true }
-                : new SourceException($"no record of {instance.Id} in storage account {_storageAccount} after the window: the server is stopped, "
-                    + "or nothing sends its PostgreSQLLogs there any more (check its diagnostic setting). The server log download keeps "
-                    + "the last logfiles.retention_days");
+            throw new SourceException($"storage account {_storageAccount} has not received the whole window of {instance.Id} yet") { NotYetPublished = true };
+        }
+        if (after == null)
+        {
+            throw new SourceException($"no record of {instance.Id} in storage account {_storageAccount} after the window: the server is stopped, "
+                + "or nothing sends its PostgreSQLLogs there any more (check its diagnostic setting). The server log download keeps "
+                + "the last logfiles.retention_days");
         }
         var log = Copied(reader, instance, copy);
         var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
