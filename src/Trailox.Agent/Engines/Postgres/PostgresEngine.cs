@@ -14,7 +14,8 @@ namespace Trailox.Agent.Engines.Postgres;
 /// agent.yaml for this engine: <c>host</c>/<c>port</c> = the primary's address, <c>username</c> = the monitoring role,
 /// and its password reference. <c>options</c>:
 /// <list type="bullet">
-/// <item><c>log_source</c>: <c>rds_api</c>, <c>azure_files</c>, <c>azure_log_analytics</c>, <c>azure_storage</c> or <c>file</c>;</item>
+/// <item><c>log_source</c>: <c>rds_api</c>, <c>azure_files</c>, <c>azure_log_analytics</c>, <c>azure_storage</c>,
+///   <c>azure_event_hub</c> or <c>file</c>;</item>
 /// <item><c>rds_api</c>: <c>instances</c> (the instance identifiers, primary first, each <c>id</c> or <c>id=host</c>)
 ///   and <c>rds_region</c>; the agent's own AWS identity reads the log files;</item>
 /// <item><c>azure_files</c>: <c>azure_subscription</c>, <c>azure_resource_group</c> and <c>azure_server</c>; the
@@ -27,6 +28,11 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <item><c>azure_storage</c> (1.30.0): the same three, and <c>azure_storage_account</c> (the storage account a diagnostic
 ///   setting sends the server's <c>PostgreSQLLogs</c> to) and optionally <c>azure_storage_container</c> (default
 ///   <c>insights-logs-postgresqllogs</c>); the agent's own Azure identity reads the blobs (<see cref="ArmAzureStorageLogs"/>);</item>
+/// <item><c>azure_event_hub</c> (1.31.0): the same three, <c>azure_event_hub_namespace</c> and
+///   <c>azure_event_hub_consumer_group</c> (a group of the agent's own), and optionally <c>azure_event_hub</c> (default
+///   <c>insights-logs-postgresqllogs</c>), <c>azure_event_hub_transport</c> (<c>amqp</c>, the default, or <c>websockets</c>)
+///   and <c>azure_event_hub_read_kb_per_second</c>; the agent's own Azure identity reads the events
+///   (<see cref="AmqpAzureEventHub"/>);</item>
 /// <item><c>azure_sign_in</c> (1.23.0), with any Azure source: <c>entra</c> signs in with a Microsoft Entra token of the
 ///   agent's Azure identity instead of a password (<see cref="PgEntraToken"/>); <c>password</c>, the default, does not;</item>
 /// <item><c>file</c>: <c>log_directory</c>, the server's log directory mounted read-only in the agent's container;</item>
@@ -40,6 +46,7 @@ public sealed class PostgresEngine : IEngine
     public const string LogSourceAzureFiles = "azure_files";
     public const string LogSourceAzureLogAnalytics = "azure_log_analytics";
     public const string LogSourceAzureStorage = "azure_storage";
+    public const string LogSourceAzureEventHub = "azure_event_hub";
     public const string DefaultDatabase = "postgres";
 
     /// <summary><c>options.azure_sign_in</c>: the role's password (the default), or the agent's Microsoft Entra identity (1.23.0).</summary>
@@ -53,15 +60,28 @@ public sealed class PostgresEngine : IEngine
     {
         "log_source", "instances", "rds_region", "log_directory", "database", "azure_subscription", "azure_resource_group", "azure_server",
         "azure_workspace_id", "azure_log_table", "azure_sign_in", "entra_group_members", "azure_storage_account", "azure_storage_container",
+        "azure_event_hub_namespace", "azure_event_hub", "azure_event_hub_consumer_group", "azure_event_hub_transport",
+        "azure_event_hub_read_kb_per_second",
     };
 
     private static readonly string[] AzureOptions = { "azure_subscription", "azure_resource_group", "azure_server" };
     private static readonly string[] LogAnalyticsOptions = { "azure_workspace_id", "azure_log_table" };
     private static readonly string[] StorageOptions = { "azure_storage_account", "azure_storage_container" };
-    private const string AzureSources = LogSourceAzureFiles + ", " + LogSourceAzureLogAnalytics + " or " + LogSourceAzureStorage;
+    private static readonly string[] EventHubOptions =
+    {
+        "azure_event_hub_namespace", "azure_event_hub", "azure_event_hub_consumer_group", "azure_event_hub_transport",
+        "azure_event_hub_read_kb_per_second",
+    };
+    private const string AzureSources = LogSourceAzureFiles + ", " + LogSourceAzureLogAnalytics + ", " + LogSourceAzureStorage + " or "
+        + LogSourceAzureEventHub;
+
+    /// <summary><c>options.azure_event_hub_transport</c>: AMQP on 5671 (the default), or AMQP over WebSockets on 443.</summary>
+    public const string TransportAmqp = "amqp";
+    public const string TransportWebSockets = "websockets";
 
     /// <summary>Whether a log source reads an Azure Database for PostgreSQL flexible server's log through Azure.</summary>
-    public static bool IsAzureSource(string? source) => source is LogSourceAzureFiles or LogSourceAzureLogAnalytics or LogSourceAzureStorage;
+    public static bool IsAzureSource(string? source) =>
+        source is LogSourceAzureFiles or LogSourceAzureLogAnalytics or LogSourceAzureStorage or LogSourceAzureEventHub;
 
     // Azure: a subscription is a GUID; a resource group is 1-90 letters, digits, '-', '_', '.', '(' and ')', not ending in
     // '.'; a flexible server's name is 3-63 lower-case letters, digits and '-', neither first nor last.
@@ -134,12 +154,14 @@ public sealed class PostgresEngine : IEngine
             e.Kind = "cloud";
             OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
             OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
+            OnlyWith(e, EventHubOptions, LogSourceAzureEventHub, problems);
             ValidateAzure(e, problems);
         }
         else if (source == LogSourceAzureLogAnalytics)
         {
             e.Kind = "cloud";
             OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
+            OnlyWith(e, EventHubOptions, LogSourceAzureEventHub, problems);
             ValidateAzure(e, problems);
             ValidateLogAnalytics(e, problems);
         }
@@ -147,8 +169,17 @@ public sealed class PostgresEngine : IEngine
         {
             e.Kind = "cloud";
             OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+            OnlyWith(e, EventHubOptions, LogSourceAzureEventHub, problems);
             ValidateAzure(e, problems);
             ValidateStorage(e, problems);
+        }
+        else if (source == LogSourceAzureEventHub)
+        {
+            e.Kind = "cloud";
+            OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+            OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
+            ValidateAzure(e, problems);
+            ValidateEventHub(e, problems);
         }
         else if (source == LogSourceFile)
         {
@@ -157,9 +188,9 @@ public sealed class PostgresEngine : IEngine
         else
         {
             problems.Add($"options.log_source: {LogSourceRdsApi} (Amazon RDS and Aurora), {LogSourceAzureFiles}, "
-                + $"{LogSourceAzureLogAnalytics} or {LogSourceAzureStorage} (Azure Database for PostgreSQL flexible server: its server "
-                + $"log download, its rows in Log Analytics, or its blobs in a storage account) or {LogSourceFile} (a self-managed "
-                + "server's log directory)");
+                + $"{LogSourceAzureLogAnalytics}, {LogSourceAzureStorage} or {LogSourceAzureEventHub} (Azure Database for PostgreSQL "
+                + "flexible server: its server log download, its rows in Log Analytics, its blobs in a storage account, or its events in "
+                + $"an event hub) or {LogSourceFile} (a self-managed server's log directory)");
         }
         ValidateSignIn(e, source, problems);
         ValidateGroupMembers(e, source, problems);
@@ -267,6 +298,7 @@ public sealed class PostgresEngine : IEngine
         OnlyWith(e, AzureOptions, AzureSources, problems);
         OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
         OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
+        OnlyWith(e, EventHubOptions, LogSourceAzureEventHub, problems);
         if (!RegionPattern.IsMatch(e.Options.GetValueOrDefault("rds_region", "")))
         {
             problems.Add("options.rds_region: the instances' AWS region, e.g. eu-west-1");
@@ -330,6 +362,36 @@ public sealed class PostgresEngine : IEngine
         }
     }
 
+    private static void ValidateEventHub(EndpointConfig e, List<string> problems)
+    {
+        if (!AzureEventHubNames.Namespace.IsMatch(e.Options.GetValueOrDefault("azure_event_hub_namespace", "")))
+        {
+            problems.Add("options.azure_event_hub_namespace: the Event Hubs namespace the server's diagnostic setting streams its "
+                + "PostgreSQLLogs to: its name (6-50 letters, digits and '-'), or its host, e.g. contoso-logs.servicebus.windows.net");
+        }
+        if (e.Options.TryGetValue("azure_event_hub", out var hub) && !AzureEventHubNames.Hub.IsMatch(hub))
+        {
+            problems.Add("options.azure_event_hub: the event hub's name (letters, digits, '.', '-' and '_'); leave it out for "
+                + $"{AzureEventHubNames.DefaultHub}, the one a diagnostic setting makes when it names none");
+        }
+        if (!AzureEventHubNames.ConsumerGroup.IsMatch(e.Options.GetValueOrDefault("azure_event_hub_consumer_group", "")))
+        {
+            problems.Add("options.azure_event_hub_consumer_group: the consumer group made for the agent on the hub (letters, digits, "
+                + "'.', '-' and '_'). The agent never guesses one: another reader's group would share its connections");
+        }
+        if (e.Options.TryGetValue("azure_event_hub_transport", out var transport) && transport is not (TransportAmqp or TransportWebSockets))
+        {
+            problems.Add($"options.azure_event_hub_transport: {TransportAmqp} (port 5671, the default) or {TransportWebSockets} (port 443)");
+        }
+        if (e.Options.TryGetValue("azure_event_hub_read_kb_per_second", out var rate)
+            && !(int.TryParse(rate, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var kb)
+                && kb is >= 64 and <= 1_048_576))
+        {
+            problems.Add("options.azure_event_hub_read_kb_per_second: how fast the agent reads the hub, 64-1048576 KB a second (default "
+                + $"{AzureEventHubLogReader.ReadBytesPerSecond / 1024}); every reader of the hub shares its throughput units' egress");
+        }
+    }
+
     private static void ValidateFile(EndpointConfig e, List<string> problems)
     {
         OnlyWith(e, new[] { "rds_region" }, LogSourceRdsApi, problems);
@@ -337,6 +399,7 @@ public sealed class PostgresEngine : IEngine
         OnlyWith(e, AzureOptions, AzureSources, problems);
         OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
         OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
+        OnlyWith(e, EventHubOptions, LogSourceAzureEventHub, problems);
         var dir = e.Options.GetValueOrDefault("log_directory", "");
         if (!dir.StartsWith('/'))
         {

@@ -183,6 +183,29 @@ endpoints:
   #     azure_storage_account: logsaccount                # the storage account's name
   #     # azure_storage_container: insights-logs-postgresqllogs   # the default: the container a diagnostic setting writes
   #
+  # Or read from the event hub a diagnostic setting already streams PostgreSQLLogs to, as a SIEM's connector does
+  # (agent 1.31.0 or later): nothing new on the server. The agent reads in a consumer group of its own, as a reader
+  # that owns no partition, so it never takes one from another reader. Its Azure identity needs Azure Event Hubs Data
+  # Receiver on the hub. Lines are read 3 to 4 minutes behind; a hub keeps events 1 to 7 days, no further back.
+  # - alias: orders-azure-event-hub
+  #   engine: postgres
+  #   kind: cloud
+  #   host: orders.postgres.database.azure.com
+  #   port: 5432
+  #   tls: true
+  #   username: trailox_monitor
+  #   password_env: TRAILOX_PG_PASSWORD
+  #   options:
+  #     log_source: azure_event_hub
+  #     azure_subscription: 00000000-0000-0000-0000-000000000000
+  #     azure_resource_group: rg-databases
+  #     azure_server: orders
+  #     azure_event_hub_namespace: contoso-logs           # the namespace's name, or its host
+  #     azure_event_hub_consumer_group: trailox           # a consumer group made for the agent
+  #     # azure_event_hub: insights-logs-postgresqllogs   # the default: the hub a diagnostic setting makes when it names none
+  #     # azure_event_hub_transport: websockets           # port 443 instead of AMQP's 5671
+  #     # azure_event_hub_read_kb_per_second: 512         # the default; every reader of the hub shares its egress
+  #
   # Any of them signed in to with the agent's Microsoft Entra identity instead of a password (agent 1.23.0 or later),
   # for a server whose authentication is "Microsoft Entra authentication only", or both: the same identity reads the
   # log and signs in. Its Entra admin maps a role to the identity (pgaadauth_create_principal_with_oid, see README).

@@ -112,7 +112,7 @@ public class AzureReplicasTests
             Options = new Dictionary<string, string> { ["log_source"] = "file", ["log_directory"] = "/var/log/pg", ["instances"] = "a, b" },
         };
 
-        Assert.Contains(new PostgresEngine().Validate(e), p => p == "options.instances: only with log_source: rds_api, azure_files, azure_log_analytics or azure_storage");
+        Assert.Contains(new PostgresEngine().Validate(e), p => p == "options.instances: only with log_source: rds_api, azure_files, azure_log_analytics, azure_storage or azure_event_hub");
     }
 
     // ---- The replicas check: read replicas, never the high-availability standby ----
