@@ -303,6 +303,33 @@ public static class PgProbeChecks
         return notes.Count > 0 ? Warn("log_analytics", message + "; " + string.Join("; ", notes)) : Ok("log_analytics", message);
     }
 
+    /// <summary>
+    /// The server's hourly blobs in a storage account over the last day. None, or no write for an hour, fails: on Azure the
+    /// platform's own sign-ins write records every minute, so silence means nothing sends the server's
+    /// <c>PostgreSQLLogs</c> there.
+    /// </summary>
+    public static PostgresCheck AzureStorageLogs(string server, string container, int hoursLastDay, long oldestMicros, long newestMicros,
+        long nowMicros)
+    {
+        string Utc(long micros) =>
+            DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
+        if (hoursLastDay == 0)
+        {
+            return Fail("storage_logs", $"{server}: no blob of its server log in container {container} in the last day. Send its "
+                + "PostgreSQLLogs category to this storage account with a diagnostic setting, or set options.azure_storage_container "
+                + "to the container it writes");
+        }
+        if (nowMicros - newestMicros > LogAnalyticsSilentMicros)
+        {
+            return Fail("storage_logs", $"{server}: the newest write of its server log in container {container} is from "
+                + $"{Utc(newestMicros)}: nothing has sent it there since. Check the server is running and its diagnostic setting "
+                + "still sends PostgreSQLLogs");
+        }
+        return Ok("storage_logs", $"{server}: {hoursLastDay} hourly blobs of its server log in container {container} in the last day, "
+            + $"the newest written {Utc(newestMicros)}, the oldest kept from {Utc(oldestMicros)}. The account keeps them for its "
+            + "lifecycle rules, or for good without one");
+    }
+
     /// <summary>Whether every replica listed could be signed in to; one that cannot is skipped by every task.</summary>
     public static PostgresCheck ReplicasAnswer(int listed, IReadOnlyList<string> failures) => failures.Count == 0
         ? Ok("instances", listed == 1 ? "the agent signs in to the replica" : $"the agent signs in to all {listed} replicas")

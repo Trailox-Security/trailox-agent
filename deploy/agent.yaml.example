@@ -164,7 +164,26 @@ endpoints:
   #     # azure_workspace_id: 00000000-0000-0000-0000-000000000000   # only to query the workspace, not the server
   #     # azure_log_table: AzureDiagnostics                         # only for the legacy table; default: where the rows are
   #
-  # Either one signed in to with the agent's Microsoft Entra identity instead of a password (agent 1.23.0 or later),
+  # The same server when a diagnostic setting already sends its PostgreSQLLogs to a storage account (agent 1.30.0 or
+  # later): the agent reads those blobs (3 to 4 minutes behind), as far back as the account keeps them. It needs
+  # Storage Blob Data Reader on the container (or the account), and the account's network rules must let it in.
+  # - alias: orders-azure-storage
+  #   engine: postgres
+  #   kind: cloud
+  #   host: orders.postgres.database.azure.com
+  #   port: 5432
+  #   tls: true
+  #   username: trailox_monitor
+  #   password_env: TRAILOX_PG_PASSWORD
+  #   options:
+  #     log_source: azure_storage
+  #     azure_subscription: 00000000-0000-0000-0000-000000000000
+  #     azure_resource_group: rg-databases
+  #     azure_server: orders
+  #     azure_storage_account: logsaccount                # the storage account's name
+  #     # azure_storage_container: insights-logs-postgresqllogs   # the default: the container a diagnostic setting writes
+  #
+  # Any of them signed in to with the agent's Microsoft Entra identity instead of a password (agent 1.23.0 or later),
   # for a server whose authentication is "Microsoft Entra authentication only", or both: the same identity reads the
   # log and signs in. Its Entra admin maps a role to the identity (pgaadauth_create_principal_with_oid, see README).
   # - alias: orders-azure-entra
