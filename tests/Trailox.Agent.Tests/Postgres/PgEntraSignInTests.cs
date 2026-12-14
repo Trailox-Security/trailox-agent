@@ -120,7 +120,7 @@ public class PgEntraSignInTests
         e.Options["rds_region"] = "eu-west-1";
 
         Assert.Contains(new PostgresEngine().Validate(e), p => p == "options.azure_sign_in: entra only with log_source: azure_files, "
-            + "azure_log_analytics or azure_storage (Azure Database for PostgreSQL flexible server)");
+            + "azure_log_analytics, azure_storage or azure_event_hub (Azure Database for PostgreSQL flexible server)");
     }
 
     /// <summary>🔴 The token is a clear-text password: never without TLS, and never to a host that is not the server's own Azure name.</summary>

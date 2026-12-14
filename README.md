@@ -444,7 +444,7 @@ read-only into the agent.
   sign in with its Microsoft Entra identity instead (from 1.23.0, below).
 - **agent.yaml:** `host`/`port`/`tls` = the primary's address; `username` and its password (on Azure, or
   `options.azure_sign_in: entra` and no password);
-  `options.log_source` = `rds_api`, `azure_files`, `azure_log_analytics`, `azure_storage` or `file`. With `rds_api`: `options.instances` = the instance identifiers,
+  `options.log_source` = `rds_api`, `azure_files`, `azure_log_analytics`, `azure_storage`, `azure_event_hub` or `file`. With `rds_api`: `options.instances` = the instance identifiers,
   primary first, each `id` or `id=host`, and `options.rds_region`. A replica's host is derived only when `host` is
   the primary's RDS instance endpoint; with an address, a CNAME or an Aurora cluster endpoint, name each replica's
   host (`id=host`). A server the agent cannot reach is skipped, and the others are read.
@@ -454,7 +454,12 @@ read-only into the agent.
   `options.azure_log_table` (`PGSQLServerLogs` or `AzureDiagnostics`; by default the one that holds the server's rows).
   With `azure_storage` (from 1.30.0): the same three, `options.azure_storage_account` (the storage account's name) and
   if needed `options.azure_storage_container` (by default `insights-logs-postgresqllogs`, the one a diagnostic setting
-  writes). With any Azure source, from 1.25.0, `options.instances` = the primary's `azure_server` first, then each read
+  writes). With `azure_event_hub` (from 1.31.0): the same three, `options.azure_event_hub_namespace` (the Event Hubs
+  namespace's name, or its host), `options.azure_event_hub_consumer_group` (a consumer group of the agent's own) and if
+  needed `options.azure_event_hub` (by default `insights-logs-postgresqllogs`, the hub a diagnostic setting makes when it
+  names none), `options.azure_event_hub_transport` (`amqp`, the default, on port 5671, or `websockets` on 443) and
+  `options.azure_event_hub_read_kb_per_second` (64 to 1048576, by default 512).
+  With any Azure source, from 1.25.0, `options.instances` = the primary's `azure_server` first, then each read
   replica's server name, each `name` or `name=host` (the replica's host is the primary's with its name as the first
   label, unless given); see Azure read replicas below.
   With `file`: `options.log_directory` = where the log directory is mounted in the container. `options.database`
@@ -518,6 +523,27 @@ read-only into the agent.
   without one, so a window can be read as far back as they go. ⚠ The lines a server writes just before it stops reach
   the account only when it starts again: a window that ended within the hour with no record after it waits, and an
   older one fails with what to check, and is read when it is asked for again after the server starts.
+  With `log_source: azure_event_hub` (from 1.31.0) the agent reads the events a diagnostic setting already streams to an
+  event hub (category `PostgreSQLLogs`), as a SIEM's connector does: nothing new on the server. Each event is
+  `{"records": [...]}`, each record the one a storage account holds as a line, and the agent makes it the same line
+  (measured: a 5-minute and a 20-minute window read from a hub and from Log Analytics held the same 89 and 389
+  records). The hub took each record 67 to 128 s after it was written, in events about once a minute that each hold
+  the minute before, spread over the hub's partitions, so the agent reads every partition together and merges the
+  server's records in order of their time, holding only a few minutes of them (128 MB at most); a window is read once
+  a record of the server after it was written 3 minutes ago. A window is never read in part: it fails when the hub
+  dropped events of it while it was read, or took a record more than 3 minutes after it was written. The agent reads in a consumer group of
+  its own (`azure_event_hub_consumer_group`): give it one. It reads as a reader that owns no partition, so it can never
+  take one from another reader: in a group where a reader owns the partitions, as a SIEM's connector often does, Azure
+  refuses the agent's reader (measured), not the owner's, and the probe says to give the agent a group of its own. It
+  keeps no checkpoint and consumes nothing: every reader of a hub reads every event. Its Azure identity needs the role
+  Azure Event Hubs Data Receiver on the hub (or its namespace), and no key; the namespace's network rules must let the
+  agent reach it on port 5671 (AMQP), or 443 with `azure_event_hub_transport: websockets`. The role reads every event of
+  the hub, every resource's that streams there; the agent reads only the server's own records. A hub holds what every
+  resource sends it, so a window reads the hub's events of its stretch, whoever's, and each instance reads them again:
+  the reads are paced to `azure_event_hub_read_kb_per_second` (512 by default), because every reader of the hub shares
+  its egress (2 MB/s for each throughput unit), the SIEM's too. ⚠ A hub keeps events for its retention only (1 day on
+  Basic, up to 7 on Standard): a window older than that cannot be read, and fails as gone, never as the part that is
+  left. ⚠ Basic has only the consumer group `$Default`: if another reader uses it, the agent needs a hub on Standard.
 - **Azure read replicas** (from 1.25.0): a read replica is a server of its own, with its own address and its own log.
   The reads, sign-ins and schema changes clients make on it, through its own name or a virtual endpoint's `.reader.`
   address, are written to the replica's log only, so a source of the primary alone does not see them. List each replica
@@ -533,10 +559,11 @@ read-only into the agent.
     Entra authentication with the primary's Entra admins is copied too (it reads Disabled for the first minutes after
     the replica is created);
   - not copied: its firewall rules (allow the agent's address on the replica too) and its diagnostic settings (with
-    `azure_log_analytics` or `azure_storage`, give the replica a diagnostic setting of its own for `PostgreSQLLogs`: it sends the lines
+    `azure_log_analytics`, `azure_storage` or `azure_event_hub`, give the replica a diagnostic setting of its own for `PostgreSQLLogs`: it sends the lines
     written from when it starts, about 20 minutes after it is made, and none from before); and the agent's
     Azure identity needs its log role on the replica too (the same custom role, at the replica's scope; with
-    `azure_storage`, the container's role already reads the replica's blobs);
+    `azure_storage`, the container's role already reads the replica's blobs, and with `azure_event_hub`, the hub's role
+    its events, when its setting streams to the same hub);
   - ⚠ a new replica's log download also lists a copy of the primary's log of the hour it was made, up to the moment it
     was made (a file of the same name as the replica's own): the agent skips a replica's line that the primary wrote in
     the same window, so that stretch ships once, as the primary's.
@@ -544,7 +571,7 @@ read-only into the agent.
   Azure's high-availability standby serves no client and is never listed: it is not a read replica.
 - **Microsoft Entra sign-in on Azure** (from 1.23.0), for a server whose authentication is "Microsoft Entra
   authentication only", or "PostgreSQL and Microsoft Entra authentication": `options.azure_sign_in: entra`, with
-  `log_source` `azure_files`, `azure_log_analytics` or `azure_storage`, and no `password_env` or `password_file`. The agent signs in as
+  `log_source` `azure_files`, `azure_log_analytics`, `azure_storage` or `azure_event_hub`, and no `password_env` or `password_file`. The agent signs in as
   `username` with an access token of its Azure identity, the same one that reads the log, for
   `https://ossrdbms-aad.database.windows.net/.default`, asked for when a connection opens and kept until 5 minutes
   before it expires (about an hour). 🔒 The token goes as a clear-text password, where channel binding does not apply,
@@ -581,7 +608,7 @@ read-only into the agent.
     that writes `%u`, no session is followed: the line ships when it names that user, and the probe warns about
     `log_error_verbosity = terse`, which leaves a function's copy without the CONTEXT that tells it apart.
 - **Microsoft Entra group members from Microsoft Graph** (from 1.24.0, opt-in, off by default):
-  `options.entra_group_members: graph`, with `log_source` `azure_files`, `azure_log_analytics` or `azure_storage`. Once a day, for each
+  `options.entra_group_members: graph`, with `log_source` `azure_files`, `azure_log_analytics`, `azure_storage` or `azure_event_hub`. Once a day, for each
   role the server labels as a Microsoft Entra group, the agent reads that group's members, nested groups' members
   included, from Microsoft Graph (`GET /v1.0/groups/{id}/transitiveMembers`), as its Azure identity with an
   application token for `https://graph.microsoft.com/.default`, and ships them in `catalog_entra_group_members`.

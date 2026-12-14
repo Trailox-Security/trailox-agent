@@ -330,6 +330,39 @@ public static class PgProbeChecks
             + "lifecycle rules, or for good without one");
     }
 
+    /// <summary>
+    /// The server's records in the event hub in the last minutes (the platform writes some every minute), and from when the
+    /// hub holds everything: its retention, 7 days at most on Standard, is how far back a window can be read.
+    /// </summary>
+    public static PostgresCheck AzureEventHub(string server, string host, string hub, string group, int partitions, long? recordMicros,
+        bool searchedAll, long oldestMicros, long newestMicros, long nowMicros)
+    {
+        string Utc(long micros) =>
+            DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
+        if (partitions == 0 || newestMicros == 0)
+        {
+            return Fail("event_hub", $"{server}: event hub {hub} in {host} holds no event. Send the server's PostgreSQLLogs category to "
+                + "it with a diagnostic setting, or set options.azure_event_hub to the hub it streams to");
+        }
+        if (recordMicros == null && !searchedAll)
+        {
+            return Warn("event_hub", $"{server}: no record of the server in the first {AzureEventHubLogReader.ProbeBytes / (1024 * 1024)} MB "
+                + $"of event hub {hub}'s last 15 minutes, which the probe reads at most: the hub takes other resources' logs too. "
+                + "Its windows show whether the server's log is read");
+        }
+        if (recordMicros is not { } record)
+        {
+            return Fail("event_hub", $"{server}: no record of the server in event hub {hub} in the last 15 minutes (its newest event, "
+                + $"from any resource, came {Utc(newestMicros)}). Check the server is running and its diagnostic setting sends "
+                + "PostgreSQLLogs to this hub");
+        }
+        var days = (nowMicros - oldestMicros) / 86_400_000_000.0;
+        return Ok("event_hub", $"{server}: its server log reaches event hub {hub} (a record of {Utc(record)}), read "
+            + $"in consumer group {group} across {partitions} partitions; the hub holds events from {Utc(oldestMicros)} "
+            + $"({days.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} days), its retention: a window older "
+            + "than that cannot be read");
+    }
+
     /// <summary>Whether every replica listed could be signed in to; one that cannot is skipped by every task.</summary>
     public static PostgresCheck ReplicasAnswer(int listed, IReadOnlyList<string> failures) => failures.Count == 0
         ? Ok("instances", listed == 1 ? "the agent signs in to the replica" : $"the agent signs in to all {listed} replicas")

@@ -38,6 +38,13 @@ public sealed class PgSource : IEngineSource
     private readonly string _storageAccount = "";
     private readonly string _storageContainer = "";
 
+    /// <summary>The event hub of <c>log_source: azure_event_hub</c>, one for the primary and its replicas; null for any other source.</summary>
+    private readonly IAzureEventHub? _hub;
+    private readonly string _hubName = "";
+    private readonly string _hubHost = "";
+    private readonly string _hubGroup = "";
+    private readonly int _hubBytesPerSecond = AzureEventHubLogReader.ReadBytesPerSecond;
+
     /// <summary>The Log Analytics table given in <c>options.azure_log_table</c>; null to read the one the rows are in.</summary>
     private readonly string? _givenTable;
 
@@ -102,10 +109,11 @@ public sealed class PgSource : IEngineSource
     /// <param name="logAnalyticsOf">Each Azure server's rows, by its name, in place of <paramref name="logAnalytics"/>.</param>
     /// <param name="storage">The storage account's blobs, for <c>log_source: azure_storage</c>; by default read through its blob service.</param>
     /// <param name="storageOf">Each Azure server's blobs, by its name, in place of <paramref name="storage"/>.</param>
+    /// <param name="eventHub">The event hub, for <c>log_source: azure_event_hub</c>; by default read through Microsoft's client.</param>
     public PgSource(EndpointConfig endpoint, IRdsLogs? rds = null, Func<DateTime>? utcNow = null, IAzureLogFiles? azure = null,
         HttpClient? http = null, IAzureLogQuery? logAnalytics = null, Azure.Core.TokenCredential? entraCredential = null,
         IEntraGraph? graph = null, Func<string, IAzureLogFiles>? azureOf = null, Func<string, IAzureLogQuery>? logAnalyticsOf = null,
-        IAzureLogBlobs? storage = null, Func<string, IAzureLogBlobs>? storageOf = null)
+        IAzureLogBlobs? storage = null, Func<string, IAzureLogBlobs>? storageOf = null, IAzureEventHub? eventHub = null)
     {
         _endpoint = endpoint;
         _catalog = new PgCatalog(endpoint, entraCredential);
@@ -150,6 +158,21 @@ public sealed class PgSource : IEngineSource
                 : storageOf?.Invoke(i.Id) ?? new ArmAzureStorageLogs(client, _storageAccount, _storageContainer, i.Id, credential.Value),
                 StringComparer.Ordinal);
         }
+        else if (source == PostgresEngine.LogSourceAzureEventHub)
+        {
+            _instances = PostgresEngine.AzureInstances(endpoint, out _);
+            _hubHost = AzureEventHubNames.Host(endpoint.Options.GetValueOrDefault("azure_event_hub_namespace", ""));
+            _hubName = endpoint.Options.GetValueOrDefault("azure_event_hub", AzureEventHubNames.DefaultHub);
+            _hubGroup = endpoint.Options.GetValueOrDefault("azure_event_hub_consumer_group", "");
+            if (int.TryParse(endpoint.Options.GetValueOrDefault("azure_event_hub_read_kb_per_second"), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var kb))
+            {
+                _hubBytesPerSecond = kb * 1024;
+            }
+            // One hub carries the primary's records and its replicas': each instance keeps its own.
+            _hub = eventHub ?? new AmqpAzureEventHub(_hubHost, _hubName, _hubGroup,
+                endpoint.Options.GetValueOrDefault("azure_event_hub_transport") == PostgresEngine.TransportWebSockets);
+        }
         else
         {
             _instances = new[] { new PgInstance(endpoint.Host, endpoint.Host, "primary") };
@@ -166,6 +189,7 @@ public sealed class PgSource : IEngineSource
                 : _azure != null ? PostgresEngine.LogSourceAzureFiles
                 : _logAnalytics != null ? PostgresEngine.LogSourceAzureLogAnalytics
                 : _storage != null ? PostgresEngine.LogSourceAzureStorage
+                : _hub != null ? PostgresEngine.LogSourceAzureEventHub
                 : PostgresEngine.LogSourceFile,
             EntraGroupMembers = _graph != null,
         };
@@ -228,6 +252,7 @@ public sealed class PgSource : IEngineSource
             : _azure != null ? await AzureLogsAsync(ct)
             : _logAnalytics != null ? await LogAnalyticsAsync(ct)
             : _storage != null ? await StorageLogsAsync(ct)
+            : _hub != null ? await EventHubLogsAsync(ct)
             : DirectoryLogs(caps.Platform);
         caps.Instances = instances;
         caps.LogFormat = format;
@@ -338,7 +363,8 @@ public sealed class PgSource : IEngineSource
     {
         var callsPerSecond = _utcNow() - FromMicros(task.EndMicros) > CatchUp ? CatchUpCallsPerSecond : LiveCallsPerSecond;
         // An Azure replica's log holds a copy of the primary's from before the replica was made (AzurePrimaryCopy).
-        var copy = (_azure != null || _logAnalytics != null || _storage != null) && _instances.Count > 1 ? new AzurePrimaryCopy() : null;
+        var copy = (_azure != null || _logAnalytics != null || _storage != null || _hub != null) && _instances.Count > 1
+            ? new AzurePrimaryCopy() : null;
         foreach (var instance in _instances)
         {
             if (_rds != null)
@@ -360,6 +386,10 @@ public sealed class PgSource : IEngineSource
             else if (_storage != null)
             {
                 await StorageWindowAsync(task, instance, rows, callsPerSecond, copy, ct);
+            }
+            else if (_hub != null)
+            {
+                await EventHubWindowAsync(task, instance, rows, copy, ct);
             }
             else
             {
@@ -508,6 +538,84 @@ public sealed class PgSource : IEngineSource
             _endpoint.Options["azure_resource_group"], instance.Id), callsPerSecond, _utcNow);
 
     /// <summary>
+    /// One window of the server's records in an event hub, read once a record of the server after it was written
+    /// <see cref="AzureEventHubLogReader.SettleMicros"/> ago, as for a storage account (<see cref="StorageWindowAsync"/>).
+    /// </summary>
+    /// <remarks>
+    /// 🔴 A hub keeps events for its retention only (7 days at most on Standard): a window that begins before what the
+    ///    hub still holds, where it has dropped events, fails as missing, and is never read as the part that is left.
+    /// </remarks>
+    private async Task EventHubWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, AzurePrimaryCopy? copy, CancellationToken ct)
+    {
+        if (_prefix == null)
+        {
+            Prefix(AzureDefaultPrefix);
+        }
+        var reader = EventHubReader(instance);
+        if (await reader.KeptFromAsync(ct) is { } kept && kept > task.StartMicros - AzureEventHubLogReader.ReadBeforeMicros)
+        {
+            throw new SourceException($"event hub {_hubName} keeps events from {Utc(kept)} only, its retention: the window from "
+                + $"{Utc(task.StartMicros)} is no longer there");
+        }
+        var now = _utcNow();
+        var recent = now - FromMicros(task.EndMicros) < StorageSettled;
+        var after = await reader.RecordAtOrAfterAsync(task.EndMicros, ct);
+        if ((after == null && recent) || (after is { } written && now < FromMicros(written + AzureEventHubLogReader.SettleMicros)))
+        {
+            throw new SourceException($"event hub {_hubName} has not received the whole window of {instance.Id} yet") { NotYetPublished = true };
+        }
+        if (after == null)
+        {
+            throw new SourceException($"no record of {instance.Id} in event hub {_hubName} after the window: the server is stopped, "
+                + "or nothing streams its PostgreSQLLogs there any more (check its diagnostic setting)");
+        }
+        var log = Copied(reader, instance, copy);
+        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
+            _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
+        await window.ReadAsync(log, ct);
+        window.WriteCounts();
+    }
+
+    private AzureEventHubLogReader EventHubReader(PgInstance instance) =>
+        new(_hub!, AzureDiagnosticRecord.ResourceId(_endpoint.Options["azure_subscription"], _endpoint.Options["azure_resource_group"],
+            instance.Id), _hubName, bytesPerSecond: _hubBytesPerSecond);
+
+    private static string Utc(long micros) =>
+        DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
+
+    /// <summary>
+    /// Each server's records in the event hub in the last <see cref="EventHubRecentMicros"/>, and from when the hub holds
+    /// everything (its retention).
+    /// </summary>
+    private async Task<(List<PostgresInstance>, List<PostgresCheck>, string)> EventHubLogsAsync(CancellationToken ct)
+    {
+        var instances = new List<PostgresInstance>();
+        var checks = new List<PostgresCheck>();
+        var now = (_utcNow() - DateTime.UnixEpoch).Ticks / 10;
+        foreach (var instance in _instances)
+        {
+            var report = new PostgresInstance { Id = instance.Id, Role = instance.Role };
+            instances.Add(report);
+            try
+            {
+                var reader = EventHubReader(instance);
+                var (partitions, found, searchedAll, newest) = await reader.RecentAsync(now - EventHubRecentMicros, ct);
+                report.OldestLogMicros = await reader.OldestMicrosAsync(ct) ?? 0;
+                checks.Add(PgProbeChecks.AzureEventHub(report.Id, _hubHost, _hubName, _hubGroup, partitions.Count, found, searchedAll,
+                    report.OldestLogMicros, newest, now));
+            }
+            catch (SourceException ex)
+            {
+                checks.Add(new PostgresCheck { Name = "event_hub", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
+            }
+        }
+        return (instances, checks, "stderr");
+    }
+
+    /// <summary>How far back the probe looks for a record of the server in the hub: the platform writes some every minute.</summary>
+    internal const long EventHubRecentMicros = 15 * 60_000_000L;
+
+    /// <summary>
     /// Each server's blobs in the storage account: how many hours of the last day, the newest write and the oldest hour.
     /// The account keeps them for its lifecycle rules, or for good.
     /// </summary>
@@ -572,6 +680,7 @@ public sealed class PgSource : IEngineSource
     {
         var (instances, checks, _) = _azure != null ? await AzureLogsAsync(ct)
             : _storage != null ? await StorageLogsAsync(ct)
+            : _hub != null ? await EventHubLogsAsync(ct)
             : await LogAnalyticsAsync(ct);
         return (instances, checks);
     }
