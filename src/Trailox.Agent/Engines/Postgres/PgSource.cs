@@ -7,8 +7,8 @@ namespace Trailox.Agent.Engines.Postgres;
 
 /// <summary>
 /// One PostgreSQL source: its servers (the primary and, on RDS and Azure, the replicas listed in agent.yaml), the server
-/// log of each, read through the RDS API, Azure's server log download or Log Analytics, or from a mounted directory, and
-/// the SQL reads of <see cref="PgCatalog"/>.
+/// log of each, read through the RDS API, Azure's server log download, Log Analytics or a storage account, or from a
+/// mounted directory, and the SQL reads of <see cref="PgCatalog"/>.
 /// </summary>
 public sealed class PgSource : IEngineSource
 {
@@ -30,6 +30,13 @@ public sealed class PgSource : IEngineSource
 
     /// <summary>Each server's rows in Log Analytics (<c>log_source: azure_log_analytics</c>), by instance id; null for any other source.</summary>
     private readonly IReadOnlyDictionary<string, IAzureLogQuery>? _logAnalytics;
+
+    /// <summary>Each server's blobs in a storage account (<c>log_source: azure_storage</c>), by instance id; null for any other source.</summary>
+    private readonly IReadOnlyDictionary<string, IAzureLogBlobs>? _storage;
+
+    /// <summary>The storage account and container of <c>log_source: azure_storage</c>.</summary>
+    private readonly string _storageAccount = "";
+    private readonly string _storageContainer = "";
 
     /// <summary>The Log Analytics table given in <c>options.azure_log_table</c>; null to read the one the rows are in.</summary>
     private readonly string? _givenTable;
@@ -93,9 +100,12 @@ public sealed class PgSource : IEngineSource
     /// <param name="graph">Microsoft Graph for <c>options.entra_group_members: graph</c>; by default as the agent's Azure identity.</param>
     /// <param name="azureOf">Each Azure server's log files, by its name, in place of <paramref name="azure"/>.</param>
     /// <param name="logAnalyticsOf">Each Azure server's rows, by its name, in place of <paramref name="logAnalytics"/>.</param>
+    /// <param name="storage">The storage account's blobs, for <c>log_source: azure_storage</c>; by default read through its blob service.</param>
+    /// <param name="storageOf">Each Azure server's blobs, by its name, in place of <paramref name="storage"/>.</param>
     public PgSource(EndpointConfig endpoint, IRdsLogs? rds = null, Func<DateTime>? utcNow = null, IAzureLogFiles? azure = null,
         HttpClient? http = null, IAzureLogQuery? logAnalytics = null, Azure.Core.TokenCredential? entraCredential = null,
-        IEntraGraph? graph = null, Func<string, IAzureLogFiles>? azureOf = null, Func<string, IAzureLogQuery>? logAnalyticsOf = null)
+        IEntraGraph? graph = null, Func<string, IAzureLogFiles>? azureOf = null, Func<string, IAzureLogQuery>? logAnalyticsOf = null,
+        IAzureLogBlobs? storage = null, Func<string, IAzureLogBlobs>? storageOf = null)
     {
         _endpoint = endpoint;
         _catalog = new PgCatalog(endpoint, entraCredential);
@@ -128,6 +138,18 @@ public sealed class PgSource : IEngineSource
                     credential.Value), StringComparer.Ordinal);
             _givenTable = endpoint.Options.GetValueOrDefault("azure_log_table");
         }
+        else if (source == PostgresEngine.LogSourceAzureStorage)
+        {
+            _instances = PostgresEngine.AzureInstances(endpoint, out _);
+            var client = http ?? new HttpClient();
+            var credential = new Lazy<Azure.Core.TokenCredential>(ArmAzureLogFiles.Credential);
+            _storageAccount = endpoint.Options.GetValueOrDefault("azure_storage_account", "");
+            _storageContainer = endpoint.Options.GetValueOrDefault("azure_storage_container", AzureStorageNames.DefaultContainer);
+            // One container holds every server's blobs, each server's under its own name.
+            _storage = _instances.ToDictionary(i => i.Id, i => i.Role == "primary" && storage != null ? storage
+                : storageOf?.Invoke(i.Id) ?? new ArmAzureStorageLogs(client, _storageAccount, _storageContainer, i.Id, credential.Value),
+                StringComparer.Ordinal);
+        }
         else
         {
             _instances = new[] { new PgInstance(endpoint.Host, endpoint.Host, "primary") };
@@ -143,6 +165,7 @@ public sealed class PgSource : IEngineSource
             LogSource = _rds != null ? PostgresEngine.LogSourceRdsApi
                 : _azure != null ? PostgresEngine.LogSourceAzureFiles
                 : _logAnalytics != null ? PostgresEngine.LogSourceAzureLogAnalytics
+                : _storage != null ? PostgresEngine.LogSourceAzureStorage
                 : PostgresEngine.LogSourceFile,
             EntraGroupMembers = _graph != null,
         };
@@ -204,6 +227,7 @@ public sealed class PgSource : IEngineSource
         var (instances, logChecks, format) = _rds != null ? await RdsLogsAsync(ct)
             : _azure != null ? await AzureLogsAsync(ct)
             : _logAnalytics != null ? await LogAnalyticsAsync(ct)
+            : _storage != null ? await StorageLogsAsync(ct)
             : DirectoryLogs(caps.Platform);
         caps.Instances = instances;
         caps.LogFormat = format;
@@ -314,7 +338,7 @@ public sealed class PgSource : IEngineSource
     {
         var callsPerSecond = _utcNow() - FromMicros(task.EndMicros) > CatchUp ? CatchUpCallsPerSecond : LiveCallsPerSecond;
         // An Azure replica's log holds a copy of the primary's from before the replica was made (AzurePrimaryCopy).
-        var copy = (_azure != null || _logAnalytics != null) && _instances.Count > 1 ? new AzurePrimaryCopy() : null;
+        var copy = (_azure != null || _logAnalytics != null || _storage != null) && _instances.Count > 1 ? new AzurePrimaryCopy() : null;
         foreach (var instance in _instances)
         {
             if (_rds != null)
@@ -332,6 +356,10 @@ public sealed class PgSource : IEngineSource
             else if (_logAnalytics != null)
             {
                 await LogAnalyticsWindowAsync(task, instance, rows, copy, ct);
+            }
+            else if (_storage != null)
+            {
+                await StorageWindowAsync(task, instance, rows, callsPerSecond, copy, ct);
             }
             else
             {
@@ -425,6 +453,82 @@ public sealed class PgSource : IEngineSource
         window.WriteCounts();
     }
 
+    /// <summary>A window older than this needs only some record of the server after it: every record of it has arrived.</summary>
+    internal static readonly TimeSpan StorageSettled = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// How far past a window a record must be in its blob before the window is read. Appends come about once a minute,
+    /// in order, each with about the minute before: a line reached its blob 67 to 145 s after it was written (40
+    /// appends, measured), and a record a minute past the end is past every record of the window.
+    /// </summary>
+    internal const long StorageArrivalMicros = 60_000_000;
+
+    /// <summary>
+    /// One window of the server's blobs in a storage account. A recent window waits until a record
+    /// <see cref="StorageArrivalMicros"/> past its end is there; an older one needs a record at or after its end.
+    /// </summary>
+    /// <remarks>
+    /// 🔴 No record after a window is never read as an empty window: on Azure the platform's own sign-ins write records
+    ///    every minute, so none means the server is stopped or nothing sends its log there any more. The window fails and
+    ///    says so. The lines written just before a stop come when the server starts again (measured: 20 hours late), and
+    ///    the window is read then.
+    /// </remarks>
+    private async Task StorageWindowAsync(AgentTask task, PgInstance instance, RowWriter rows, double callsPerSecond, AzurePrimaryCopy? copy,
+        CancellationToken ct)
+    {
+        if (_prefix == null)
+        {
+            Prefix(AzureDefaultPrefix);
+        }
+        var reader = StorageReader(instance, callsPerSecond);
+        var recent = _utcNow() - FromMicros(task.EndMicros) < StorageSettled;
+        if (!await reader.WrittenPastAsync(task.EndMicros + (recent ? StorageArrivalMicros : 0), ct))
+        {
+            throw recent
+                ? new SourceException($"storage account {_storageAccount} has not received the whole window of {instance.Id} yet") { NotYetPublished = true }
+                : new SourceException($"no record of {instance.Id} in storage account {_storageAccount} after the window: the server is stopped, "
+                    + "or nothing sends its PostgreSQLLogs there any more (check its diagnostic setting). The server log download keeps "
+                    + "the last logfiles.retention_days");
+        }
+        var log = Copied(reader, instance, copy);
+        var window = new PgWindowReader(instance.Id, task.StartMicros, task.EndMicros, rows.Sink, rows,
+            _english, _rotationMinutes, _prefix, SessionsOf(instance), log, azureFile: true);
+        await window.ReadAsync(log, ct);
+        window.WriteCounts();
+    }
+
+    private AzureStorageLogReader StorageReader(PgInstance instance, double callsPerSecond) =>
+        new(_storage![instance.Id], AzureDiagnosticRecord.ResourceId(_endpoint.Options["azure_subscription"],
+            _endpoint.Options["azure_resource_group"], instance.Id), callsPerSecond, _utcNow);
+
+    /// <summary>
+    /// Each server's blobs in the storage account: how many hours of the last day, the newest write and the oldest hour.
+    /// The account keeps them for its lifecycle rules, or for good.
+    /// </summary>
+    private async Task<(List<PostgresInstance>, List<PostgresCheck>, string)> StorageLogsAsync(CancellationToken ct)
+    {
+        var instances = new List<PostgresInstance>();
+        var checks = new List<PostgresCheck>();
+        foreach (var instance in _instances)
+        {
+            var report = new PostgresInstance { Id = instance.Id, Role = instance.Role };
+            instances.Add(report);
+            try
+            {
+                var reader = StorageReader(instance, LiveCallsPerSecond);
+                var lastDay = await reader.LastDayAsync(ct);
+                report.OldestLogMicros = await reader.OldestMicrosAsync(ct) ?? 0;
+                checks.Add(PgProbeChecks.AzureStorageLogs(report.Id, _storageContainer, lastDay.Count, report.OldestLogMicros,
+                    lastDay.Select(b => b.LastModifiedMicros).DefaultIfEmpty(0).Max(), (_utcNow() - DateTime.UnixEpoch).Ticks / 10));
+            }
+            catch (SourceException ex)
+            {
+                checks.Add(new PostgresCheck { Name = "storage_logs", Status = "fail", Message = Runner.EndpointSession.Trim(ex.Message) });
+            }
+        }
+        return (instances, checks, "stderr");
+    }
+
     /// <summary>
     /// Each server's rows in Log Analytics: which table and workspace hold them (<see cref="LogTargetOf"/>), how many came
     /// in the last day, the newest and the oldest. A workspace keeps them for its retention.
@@ -460,7 +564,9 @@ public sealed class PgSource : IEngineSource
     /// <summary>The probe's report of each Azure server's log, without signing in to the server: for tests.</summary>
     internal async Task<(List<PostgresInstance> Instances, List<PostgresCheck> Checks)> AzureLogReportAsync(CancellationToken ct)
     {
-        var (instances, checks, _) = _azure != null ? await AzureLogsAsync(ct) : await LogAnalyticsAsync(ct);
+        var (instances, checks, _) = _azure != null ? await AzureLogsAsync(ct)
+            : _storage != null ? await StorageLogsAsync(ct)
+            : await LogAnalyticsAsync(ct);
         return (instances, checks);
     }
 

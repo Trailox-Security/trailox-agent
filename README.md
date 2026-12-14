@@ -390,15 +390,16 @@ connects to the cluster.
 ### PostgreSQL
 
 PostgreSQL 13 or later, from 1.12.0: Amazon RDS and Aurora, whose server log the agent reads through the RDS API;
-from 1.22.0 Azure Database for PostgreSQL flexible server, whose server log the agent reads from Azure's log download
-or from Log Analytics; or a self-managed server, whose log directory is mounted read-only into the agent.
+from 1.22.0 Azure Database for PostgreSQL flexible server, whose server log the agent reads from Azure's log download,
+from Log Analytics or (from 1.30.0) from a storage account; or a self-managed server, whose log directory is mounted
+read-only into the agent.
 
 - **Reads:**
   - the server log, for sign-ins (`log_connections`, `log_disconnections`), failed sign-ins and DDL
     (`log_statement = 'ddl'`). On RDS and Aurora through `DescribeDBLogFiles` and `DownloadDBLogFilePortion`:
     no CloudWatch export is needed. On Azure from the server log download, through Azure Resource Manager, or from
-    Log Analytics, where a diagnostic setting sends it. On a self-managed server from the log directory, where the
-    server writes it;
+    Log Analytics or a storage account, where a diagnostic setting sends it. On a self-managed server from the log
+    directory, where the server writes it;
   - at most every 15 minutes, the counters of `pg_stat_statements` without their text (`showtext := false`),
     on each server;
   - from 1.29.0, when Trailox asks for them, the read counters of each table (`pg_stat_user_tables`, and
@@ -443,7 +444,7 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   sign in with its Microsoft Entra identity instead (from 1.23.0, below).
 - **agent.yaml:** `host`/`port`/`tls` = the primary's address; `username` and its password (on Azure, or
   `options.azure_sign_in: entra` and no password);
-  `options.log_source` = `rds_api`, `azure_files`, `azure_log_analytics` or `file`. With `rds_api`: `options.instances` = the instance identifiers,
+  `options.log_source` = `rds_api`, `azure_files`, `azure_log_analytics`, `azure_storage` or `file`. With `rds_api`: `options.instances` = the instance identifiers,
   primary first, each `id` or `id=host`, and `options.rds_region`. A replica's host is derived only when `host` is
   the primary's RDS instance endpoint; with an address, a CNAME or an Aurora cluster endpoint, name each replica's
   host (`id=host`). A server the agent cannot reach is skipped, and the others are read.
@@ -451,7 +452,9 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   `options.azure_server` (the server's name, the first label of its host). With `azure_log_analytics`: the same
   three, and if needed `options.azure_workspace_id` (query that workspace, not the server's own rows) and
   `options.azure_log_table` (`PGSQLServerLogs` or `AzureDiagnostics`; by default the one that holds the server's rows).
-  With either Azure source, from 1.25.0, `options.instances` = the primary's `azure_server` first, then each read
+  With `azure_storage` (from 1.30.0): the same three, `options.azure_storage_account` (the storage account's name) and
+  if needed `options.azure_storage_container` (by default `insights-logs-postgresqllogs`, the one a diagnostic setting
+  writes). With any Azure source, from 1.25.0, `options.instances` = the primary's `azure_server` first, then each read
   replica's server name, each `name` or `name=host` (the replica's host is the primary's with its name as the first
   label, unless given); see Azure read replicas below.
   With `file`: `options.log_directory` = where the log directory is mounted in the container. `options.database`
@@ -503,6 +506,18 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   (or Log Analytics Reader): it reads that table only, but every server's rows in it, and with `AzureDiagnostics`, the
   table every resource's legacy diagnostics share, every resource's. ⚠ Azure leaves out of both its sources
   a record longer than about 64 KB: a 70,000-character DDL statement was in neither, a 10,000-character one in both.
+  With `log_source: azure_storage` (from 1.30.0) the agent reads the blobs a diagnostic setting already sends to a
+  storage account (category `PostgreSQLLogs`; Azure writes them to container `insights-logs-postgresqllogs`, one append
+  blob an hour for each server): nothing new on the server. Each blob line is the record Log Analytics holds as a row,
+  and the agent makes it the same line (measured: the same hours read from both held the same records). Records reach
+  their blob about once a minute, 1 to 2½ minutes after they are written, so a window is read once a record a minute
+  past its end is there. The agent's Azure identity needs Storage Blob Data Reader on the container (or the account),
+  and the account's network rules must let the agent in. The role reads every blob in the container, every server's
+  that sends there; the agent reads only the server's own records. It cannot write, delete or lease a blob, so it takes
+  nothing from another reader of the same blobs. The account keeps the blobs for its lifecycle rules, or for good
+  without one, so a window can be read as far back as they go. ⚠ The lines a server writes just before it stops reach
+  the account only when it starts again: a window whose end has no record after it waits for them, and an older one
+  fails with what to check.
 - **Azure read replicas** (from 1.25.0): a read replica is a server of its own, with its own address and its own log.
   The reads, sign-ins and schema changes clients make on it, through its own name or a virtual endpoint's `.reader.`
   address, are written to the replica's log only, so a source of the primary alone does not see them. List each replica
@@ -518,9 +533,10 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     Entra authentication with the primary's Entra admins is copied too (it reads Disabled for the first minutes after
     the replica is created);
   - not copied: its firewall rules (allow the agent's address on the replica too) and its diagnostic settings (with
-    `azure_log_analytics`, give the replica a diagnostic setting of its own for `PostgreSQLLogs`: it sends the lines
+    `azure_log_analytics` or `azure_storage`, give the replica a diagnostic setting of its own for `PostgreSQLLogs`: it sends the lines
     written from when it starts, about 20 minutes after it is made, and none from before); and the agent's
-    Azure identity needs its log role on the replica too (the same custom role, at the replica's scope);
+    Azure identity needs its log role on the replica too (the same custom role, at the replica's scope; with
+    `azure_storage`, the container's role already reads the replica's blobs);
   - ⚠ a new replica's log download also lists a copy of the primary's log of the hour it was made, up to the moment it
     was made (a file of the same name as the replica's own): the agent skips a replica's line that the primary wrote in
     the same window, so that stretch ships once, as the primary's.
@@ -528,7 +544,7 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   Azure's high-availability standby serves no client and is never listed: it is not a read replica.
 - **Microsoft Entra sign-in on Azure** (from 1.23.0), for a server whose authentication is "Microsoft Entra
   authentication only", or "PostgreSQL and Microsoft Entra authentication": `options.azure_sign_in: entra`, with
-  `log_source` `azure_files` or `azure_log_analytics`, and no `password_env` or `password_file`. The agent signs in as
+  `log_source` `azure_files`, `azure_log_analytics` or `azure_storage`, and no `password_env` or `password_file`. The agent signs in as
   `username` with an access token of its Azure identity, the same one that reads the log, for
   `https://ossrdbms-aad.database.windows.net/.default`, asked for when a connection opens and kept until 5 minutes
   before it expires (about an hour). 🔒 The token goes as a clear-text password, where channel binding does not apply,
@@ -565,7 +581,7 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
     that writes `%u`, no session is followed: the line ships when it names that user, and the probe warns about
     `log_error_verbosity = terse`, which leaves a function's copy without the CONTEXT that tells it apart.
 - **Microsoft Entra group members from Microsoft Graph** (from 1.24.0, opt-in, off by default):
-  `options.entra_group_members: graph`, with `log_source` `azure_files` or `azure_log_analytics`. Once a day, for each
+  `options.entra_group_members: graph`, with `log_source` `azure_files`, `azure_log_analytics` or `azure_storage`. Once a day, for each
   role the server labels as a Microsoft Entra group, the agent reads that group's members, nested groups' members
   included, from Microsoft Graph (`GET /v1.0/groups/{id}/transitiveMembers`), as its Azure identity with an
   application token for `https://graph.microsoft.com/.default`, and ships them in `catalog_entra_group_members`.
@@ -588,7 +604,8 @@ or from Log Analytics; or a self-managed server, whose log directory is mounted 
   `pg_stat_statements.track` not `none`), `log_error_verbosity` (where pgaudit is loaded, or on Azure with a prefix that writes `%u`: not `terse`), `instances`
   (each replica answers), `replicas` (every replica streaming from the primary is listed; on Azure from 1.25.0, every
   read replica, and never the high-availability standby, whose two connections also stream), `log_files`,
-  `log_analytics` (the server's rows in the last day; one of each per server listed) and
+  `log_analytics` (the server's rows in the last day), `storage_logs` (the server's hourly blobs in the last day; one
+  of each per server listed) and
   `log_line_prefix` (the prefix, which of `%u`, `%c` and `%p` it
   lacks, and how a line's user is found), each `ok`, `warn` or `fail` with what to change.
 - **A rejected password:** the agent stops signing in to that source, for its probe and its tasks, until it

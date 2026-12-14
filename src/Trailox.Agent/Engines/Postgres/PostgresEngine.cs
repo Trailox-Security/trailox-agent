@@ -14,7 +14,7 @@ namespace Trailox.Agent.Engines.Postgres;
 /// agent.yaml for this engine: <c>host</c>/<c>port</c> = the primary's address, <c>username</c> = the monitoring role,
 /// and its password reference. <c>options</c>:
 /// <list type="bullet">
-/// <item><c>log_source</c>: <c>rds_api</c>, <c>azure_files</c>, <c>azure_log_analytics</c> or <c>file</c>;</item>
+/// <item><c>log_source</c>: <c>rds_api</c>, <c>azure_files</c>, <c>azure_log_analytics</c>, <c>azure_storage</c> or <c>file</c>;</item>
 /// <item><c>rds_api</c>: <c>instances</c> (the instance identifiers, primary first, each <c>id</c> or <c>id=host</c>)
 ///   and <c>rds_region</c>; the agent's own AWS identity reads the log files;</item>
 /// <item><c>azure_files</c>: <c>azure_subscription</c>, <c>azure_resource_group</c> and <c>azure_server</c>; the
@@ -24,7 +24,10 @@ namespace Trailox.Agent.Engines.Postgres;
 /// <item><c>azure_log_analytics</c>: the same three, and optionally <c>azure_workspace_id</c> (query the workspace, not
 ///   the server) and <c>azure_log_table</c> (<c>PGSQLServerLogs</c> or <c>AzureDiagnostics</c>; default: the one the
 ///   server's rows are in); the agent's own Azure identity queries them (<see cref="ArmLogAnalyticsQuery"/>);</item>
-/// <item><c>azure_sign_in</c> (1.23.0), with either Azure source: <c>entra</c> signs in with a Microsoft Entra token of the
+/// <item><c>azure_storage</c> (1.30.0): the same three, and <c>azure_storage_account</c> (the storage account a diagnostic
+///   setting sends the server's <c>PostgreSQLLogs</c> to) and optionally <c>azure_storage_container</c> (default
+///   <c>insights-logs-postgresqllogs</c>); the agent's own Azure identity reads the blobs (<see cref="ArmAzureStorageLogs"/>);</item>
+/// <item><c>azure_sign_in</c> (1.23.0), with any Azure source: <c>entra</c> signs in with a Microsoft Entra token of the
 ///   agent's Azure identity instead of a password (<see cref="PgEntraToken"/>); <c>password</c>, the default, does not;</item>
 /// <item><c>file</c>: <c>log_directory</c>, the server's log directory mounted read-only in the agent's container;</item>
 /// <item><c>database</c>: where the agent signs in for the counters (default <c>postgres</c>).</item>
@@ -36,6 +39,7 @@ public sealed class PostgresEngine : IEngine
     public const string LogSourceFile = "file";
     public const string LogSourceAzureFiles = "azure_files";
     public const string LogSourceAzureLogAnalytics = "azure_log_analytics";
+    public const string LogSourceAzureStorage = "azure_storage";
     public const string DefaultDatabase = "postgres";
 
     /// <summary><c>options.azure_sign_in</c>: the role's password (the default), or the agent's Microsoft Entra identity (1.23.0).</summary>
@@ -48,18 +52,27 @@ public sealed class PostgresEngine : IEngine
     private static readonly HashSet<string> KnownOptions = new(StringComparer.Ordinal)
     {
         "log_source", "instances", "rds_region", "log_directory", "database", "azure_subscription", "azure_resource_group", "azure_server",
-        "azure_workspace_id", "azure_log_table", "azure_sign_in", "entra_group_members",
+        "azure_workspace_id", "azure_log_table", "azure_sign_in", "entra_group_members", "azure_storage_account", "azure_storage_container",
     };
 
     private static readonly string[] AzureOptions = { "azure_subscription", "azure_resource_group", "azure_server" };
     private static readonly string[] LogAnalyticsOptions = { "azure_workspace_id", "azure_log_table" };
-    private const string AzureSources = LogSourceAzureFiles + " or " + LogSourceAzureLogAnalytics;
+    private static readonly string[] StorageOptions = { "azure_storage_account", "azure_storage_container" };
+    private const string AzureSources = LogSourceAzureFiles + ", " + LogSourceAzureLogAnalytics + " or " + LogSourceAzureStorage;
+
+    /// <summary>Whether a log source reads an Azure Database for PostgreSQL flexible server's log through Azure.</summary>
+    public static bool IsAzureSource(string? source) => source is LogSourceAzureFiles or LogSourceAzureLogAnalytics or LogSourceAzureStorage;
 
     // Azure: a subscription is a GUID; a resource group is 1-90 letters, digits, '-', '_', '.', '(' and ')', not ending in
     // '.'; a flexible server's name is 3-63 lower-case letters, digits and '-', neither first nor last.
     private static readonly Regex SubscriptionPattern = new(@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", RegexOptions.Compiled);
     private static readonly Regex ResourceGroupPattern = new(@"^[-\w.()]{0,89}[-\w()]\z", RegexOptions.Compiled);
     private static readonly Regex AzureServerPattern = new(@"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z", RegexOptions.Compiled);
+
+    // A storage account's name is 3-24 lower-case letters and digits; a container's 3-63 lower-case letters, digits and
+    // '-', a letter or digit first and last, no two '-' together.
+    private static readonly Regex StorageAccountPattern = new(@"^[a-z0-9]{3,24}\z", RegexOptions.Compiled);
+    private static readonly Regex ContainerPattern = new(@"^(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z", RegexOptions.Compiled);
 
     // RDS instance identifiers: a letter, then letters, digits and '-', at most 63.
     private static readonly Regex InstancePattern = new(@"^[A-Za-z][A-Za-z0-9-]{0,62}\z", RegexOptions.Compiled);
@@ -120,13 +133,22 @@ public sealed class PostgresEngine : IEngine
         {
             e.Kind = "cloud";
             OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+            OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
             ValidateAzure(e, problems);
         }
         else if (source == LogSourceAzureLogAnalytics)
         {
             e.Kind = "cloud";
+            OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
             ValidateAzure(e, problems);
             ValidateLogAnalytics(e, problems);
+        }
+        else if (source == LogSourceAzureStorage)
+        {
+            e.Kind = "cloud";
+            OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+            ValidateAzure(e, problems);
+            ValidateStorage(e, problems);
         }
         else if (source == LogSourceFile)
         {
@@ -134,9 +156,10 @@ public sealed class PostgresEngine : IEngine
         }
         else
         {
-            problems.Add($"options.log_source: {LogSourceRdsApi} (Amazon RDS and Aurora), {LogSourceAzureFiles} or "
-                + $"{LogSourceAzureLogAnalytics} (Azure Database for PostgreSQL flexible server: its server log download, or its "
-                + $"rows in Log Analytics) or {LogSourceFile} (a self-managed server's log directory)");
+            problems.Add($"options.log_source: {LogSourceRdsApi} (Amazon RDS and Aurora), {LogSourceAzureFiles}, "
+                + $"{LogSourceAzureLogAnalytics} or {LogSourceAzureStorage} (Azure Database for PostgreSQL flexible server: its server "
+                + $"log download, its rows in Log Analytics, or its blobs in a storage account) or {LogSourceFile} (a self-managed "
+                + "server's log directory)");
         }
         ValidateSignIn(e, source, problems);
         ValidateGroupMembers(e, source, problems);
@@ -169,7 +192,7 @@ public sealed class PostgresEngine : IEngine
                 + $"Microsoft Graph) or {GroupMembersOff} (the default)");
             return;
         }
-        if (members == GroupMembersGraph && source is not (LogSourceAzureFiles or LogSourceAzureLogAnalytics))
+        if (members == GroupMembersGraph && !IsAzureSource(source))
         {
             problems.Add($"options.entra_group_members: {GroupMembersGraph} only with log_source: {AzureSources} (Azure Database for "
                 + "PostgreSQL flexible server, read as the agent's Azure identity)");
@@ -203,7 +226,7 @@ public sealed class PostgresEngine : IEngine
         {
             return;
         }
-        if (source is not (LogSourceAzureFiles or LogSourceAzureLogAnalytics))
+        if (!IsAzureSource(source))
         {
             problems.Add($"options.azure_sign_in: {SignInEntra} only with log_source: {AzureSources} (Azure Database for PostgreSQL flexible server)");
         }
@@ -216,7 +239,7 @@ public sealed class PostgresEngine : IEngine
             problems.Add($"host: the server's own name, e.g. orders{AzureHostSuffix}, with options.azure_sign_in: {SignInEntra}: the agent "
                 + "checks the server's certificate against it, and sends its token to no other host");
         }
-        else if (e.Options.ContainsKey("instances") && (source is LogSourceAzureFiles or LogSourceAzureLogAnalytics)
+        else if (e.Options.ContainsKey("instances") && IsAzureSource(source)
             && AzureServerPattern.IsMatch(e.Options.GetValueOrDefault("azure_server", "")))
         {
             foreach (var replica in AzureInstances(e, out _).Skip(1).Where(i => !IsAzureName(i.Host)))
@@ -243,6 +266,7 @@ public sealed class PostgresEngine : IEngine
         OnlyWith(e, new[] { "log_directory" }, LogSourceFile, problems);
         OnlyWith(e, AzureOptions, AzureSources, problems);
         OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+        OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
         if (!RegionPattern.IsMatch(e.Options.GetValueOrDefault("rds_region", "")))
         {
             problems.Add("options.rds_region: the instances' AWS region, e.g. eu-west-1");
@@ -292,12 +316,27 @@ public sealed class PostgresEngine : IEngine
         }
     }
 
+    private static void ValidateStorage(EndpointConfig e, List<string> problems)
+    {
+        if (!StorageAccountPattern.IsMatch(e.Options.GetValueOrDefault("azure_storage_account", "")))
+        {
+            problems.Add("options.azure_storage_account: the storage account's name (3-24 lower-case letters and digits) that the "
+                + "server's diagnostic setting sends its PostgreSQLLogs to");
+        }
+        if (e.Options.TryGetValue("azure_storage_container", out var container) && !ContainerPattern.IsMatch(container))
+        {
+            problems.Add("options.azure_storage_container: the container's name (3-63 lower-case letters, digits and '-'); leave it "
+                + $"out for {AzureStorageNames.DefaultContainer}, the one a diagnostic setting writes");
+        }
+    }
+
     private static void ValidateFile(EndpointConfig e, List<string> problems)
     {
         OnlyWith(e, new[] { "rds_region" }, LogSourceRdsApi, problems);
         OnlyWith(e, new[] { "instances" }, $"{LogSourceRdsApi}, {AzureSources}", problems);
         OnlyWith(e, AzureOptions, AzureSources, problems);
         OnlyWith(e, LogAnalyticsOptions, LogSourceAzureLogAnalytics, problems);
+        OnlyWith(e, StorageOptions, LogSourceAzureStorage, problems);
         var dir = e.Options.GetValueOrDefault("log_directory", "");
         if (!dir.StartsWith('/'))
         {
