@@ -934,8 +934,9 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   reaches that table only; without `query/read` it is refused), or Log Analytics Reader. Every query sends
   `Cache-Control: no-cache`: Azure answers repeated text from a cache for about 2 minutes (measured). The table is `options.azure_log_table` (`PGSQLServerLogs` or `AzureDiagnostics`), else the one
   the probe found the server's rows in, `PGSQLServerLogs` first. Each row is made the download's line: its `Message`
-  as JSON string content, then `Detail`, `DetailLog`, `Context` and `Statement` as `","detail": "...` and so on (from 1.30.0 also `SqlErrorCode`, the
-  record's SQLSTATE, which the download's lines do not carry), so
+  as JSON string content, then `Detail`, `DetailLog`, `Context` and `Statement` as `","detail": "...` and so on (from 1.31.0 also `SqlErrorCode`, the
+  record's SQLSTATE, which the download's lines do not carry, and which a storage account's or an event hub's record
+  carries as `sqlerrcode`), so
   one parser reads both sources (measured: the same stretch read from both gives every Log Analytics row as a
   download line, to the character; the download also holds Azure's own `[Microsoft Entra]`, `[pg-availability]` and
   `pg_qs` lines). An answer past 500,000 rows or about 64 MB comes back 200 with a `PartialError`: the page is asked
@@ -1075,9 +1076,9 @@ these, by its level and the start of its message (English messages only):
 | failure | any `FATAL` or `PANIC`, with its `DETAIL` |
 | DDL | `LOG` `statement: ...` (the simple protocol) and `execute <name>: ...` (the extended protocol): the DDL at `log_statement = ddl`, and with `mod` or `all` the other statements the server logs |
 | pgaudit (from 1.14.0) | `LOG` `AUDIT: ...` of class `READ` or `WRITE`, grouped per minute (below) |
-| refusal (from 1.30.0) | `ERROR` with SQLSTATE `42501` (insufficient privilege), as its statement's shape, grouped per minute (below) |
+| refusal (from 1.31.0) | `ERROR` with SQLSTATE `42501` (insufficient privilege), as its statement's shape, grouped per minute (below) |
 
-Every other record is counted, not shipped. From 1.30.0 every other `ERROR` counts per SQLSTATE class
+Every other record is counted, not shipped. From 1.31.0 every other `ERROR` counts per SQLSTATE class
 (`counted.error_23` for a `23505`), or in `counted.error` when its code is not known. A record's `STATEMENT` is never
 shipped as written, nor the `DETAIL` of a DDL record (its parameters).
 
@@ -1180,7 +1181,7 @@ OBJECT_NAME,STATEMENT,PARAMETER`, each field CSV-quoted when it holds a comma, a
 - Past 10,000 groups in one minute, that minute's further statements go into one row whose `audit_class` is
   `__other__`, with only its count.
 
-**Refused statements (from 1.30.0).** A statement the server refused for want of a privilege (`ERROR`, SQLSTATE
+**Refused statements (from 1.31.0).** A statement the server refused for want of a privilege (`ERROR`, SQLSTATE
 `42501`: `permission denied for table t`, `must be owner of table t`, a row-level security policy) ships as its shape,
 grouped per minute.
 - The code is read from the log where the log carries one: csvlog, jsonlog, a prefix with `%e`, Azure's Log Analytics.
@@ -1244,7 +1245,7 @@ grouped per minute.
   `azure_event_hub`. From 1.24.0, `counted.entra_unverified`
   (Azure's Microsoft Entra lines that could not be told to be Azure's, above). From 1.29.0, `counted.statement_unread`,
   `counted.statement_context` and `counted.audit_unread` (**Statement text**, above); and a stderr line that is no
-  record's own counts in `unreadable`. From 1.30.0, `refusals` (refused statements taken), `refusal_rows`,
+  record's own counts in `unreadable`. From 1.31.0, `refusals` (refused statements taken), `refusal_rows`,
   `refusal_overflow` (refusals in an `__other__` row), `refusal_late` (refusals of a minute already shipped, which
   open a second row for it), `counted.refusal_unread`, and the other errors per class (`counted.error_23`,
   `counted.error`) in place of `counted.other`.

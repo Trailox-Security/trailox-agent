@@ -25,8 +25,15 @@ public static class AzureDiagnosticRecord
 {
     public const string Category = "PostgreSQLLogs";
 
-    /// <summary>The fields after the text, in the order a Log Analytics row gives them (<see cref="ArmLogAnalyticsQuery.Page"/>).</summary>
-    private static readonly string[] FieldNames = { "detail", "detail_log", "context", "statement" };
+    /// <summary>
+    /// The fields after the text, in the order a Log Analytics row gives them (<see cref="ArmLogAnalyticsQuery.Page"/>):
+    /// each the record's property of that name, the SQLSTATE last from <c>sqlerrcode</c> (Log Analytics' <c>SqlErrorCode</c>).
+    /// </summary>
+    private static readonly (string Field, string Property)[] FieldNames =
+    {
+        ("detail", "detail"), ("detail_log", "detail_log"), ("context", "context"), ("statement", "statement"),
+        (PgAzureLine.SqlState, "sqlerrcode"),
+    };
 
     /// <summary>What a record is to the server read.</summary>
     public enum Kind
@@ -66,7 +73,8 @@ public static class AzureDiagnosticRecord
         {
             return Kind.Unreadable;
         }
-        row = new AzureLogRow(at.UtcTicks, "", message, FieldNames.Select(n => new PgAzureLine.Field(n, Str(properties, n) ?? "")).ToList());
+        row = new AzureLogRow(at.UtcTicks, "", message,
+            FieldNames.Select(n => new PgAzureLine.Field(n.Field, Str(properties, n.Property) ?? "")).ToList());
         return Kind.Row;
     }
 
