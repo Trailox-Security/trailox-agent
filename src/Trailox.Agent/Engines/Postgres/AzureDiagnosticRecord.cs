@@ -66,17 +66,70 @@ public static class AzureDiagnosticRecord
         {
             return Kind.Other;
         }
-        if (Str(record, "time") is not { } time
-            || !DateTimeOffset.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at)
+        if (Ticks(Str(record, "time")) is not { } ticks
             || !record.TryGetProperty("properties", out var properties) || properties.ValueKind != JsonValueKind.Object
             || Str(properties, "message") is not { Length: > 0 } message)
         {
             return Kind.Unreadable;
         }
-        row = new AzureLogRow(at.UtcTicks, "", message,
+        row = new AzureLogRow(ticks, "", message,
             FieldNames.Select(n => new PgAzureLine.Field(n.Field, Str(properties, n.Property) ?? "")).ToList());
         return Kind.Row;
     }
+
+    /// <summary>
+    /// What a record not made a row says of itself, from as much of it as there is: the start of one too long to read
+    /// whole, or a whole one with no text. Another resource's or category's (<see cref="Kind.Other"/>) when its start
+    /// names one; else <see cref="Kind.Unreadable"/>, with its <c>time</c> when that comes before the bytes end. Its
+    /// properties are looked at in order, up to the first whose value is cut off: Azure writes <c>time</c>,
+    /// <c>resourceId</c> and <c>category</c> first.
+    /// </summary>
+    public static Kind Head(ReadOnlySpan<byte> utf8, string resourceId, out long? micros)
+    {
+        micros = null;
+        var reader = new Utf8JsonReader(utf8, isFinalBlock: false, state: default);
+        try
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return Kind.Unreadable;
+            }
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                var name = reader.GetString();
+                if (!reader.Read() || (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray && !reader.TrySkip()))
+                {
+                    break;
+                }
+                var value = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+                switch (name)
+                {
+                    case "resourceId" when !string.Equals(value, resourceId, StringComparison.OrdinalIgnoreCase):
+                    case "category" when !string.Equals(value, Category, StringComparison.OrdinalIgnoreCase):
+                        micros = null;
+                        return Kind.Other;
+                    case "time":
+                        micros = Ticks(value) is { } ticks ? (ticks - DateTime.UnixEpoch.Ticks) / 10 : null;
+                        break;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON from there on: what came before it stands.
+        }
+        return Kind.Unreadable;
+    }
+
+    /// <summary>A record's own <c>time</c>, in microseconds: null when it is no object, or has no time that reads.</summary>
+    public static long? Micros(JsonElement record) =>
+        record.ValueKind == JsonValueKind.Object && Ticks(Str(record, "time")) is { } ticks ? (ticks - DateTime.UnixEpoch.Ticks) / 10 : null;
+
+    /// <summary>A record's <c>time</c> as 100 ns ticks; null for none.</summary>
+    private static long? Ticks(string? time) =>
+        time != null && DateTimeOffset.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at)
+            ? at.UtcTicks
+            : null;
 
     /// <summary>One record, as the UTF-8 bytes of one line of a blob.</summary>
     public static Kind Read(ReadOnlyMemory<byte> utf8, string resourceId, out AzureLogRow? row)

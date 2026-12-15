@@ -548,8 +548,9 @@ public sealed class AzureLogAnalyticsReader : IAzureLog
             {
                 if (row.Message.Length == 0)
                 {
-                    // No record to read: a line of nothing would join the record before it.
-                    Stats.Unreadable++;
+                    // No record to read: a line of nothing would join the record before it. Kept by its id, so a
+                    // look-back or the next window reading it again adds nothing; it has no text, so no size.
+                    Stats.PassedOver(row.ItemId, row.Ticks, row.Micros, 0);
                     continue;
                 }
                 var line = row.Line();

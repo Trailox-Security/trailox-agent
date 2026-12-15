@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Azure.Messaging.EventHubs;
 using Trailox.Agent.Config;
 using Trailox.Agent.Engines;
@@ -274,7 +275,7 @@ public class AzureEventHubLogsTests
 
         Assert.NotEmpty(expected);
         Assert.Equal(expected, lines);
-        Assert.Equal(0, reader.Stats.Unreadable);
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(long.MinValue, long.MaxValue));
     }
 
     /// <summary>An event that is not <c>{"records": [...]}</c> is counted unreadable once, and the events around it are read.</summary>
@@ -301,7 +302,100 @@ public class AzureEventHubLogsTests
         var lines = await LinesAsync(reader, "2026-01-15 15:33:00", "2026-01-15 15:35:00");
 
         Assert.Equal(expected, lines);
-        Assert.Equal(1, reader.Stats.Unreadable);
+        Assert.Equal(1, reader.Stats.PassedOverIn(long.MinValue, long.MaxValue).Lines);
+    }
+
+    /// <summary>The rows as <see cref="HubOf"/> gives them, and one more event in partition 0, taken at <paramref name="takenUtc"/>.</summary>
+    private static FakeHub HubWith(IReadOnlyList<AzureLogRow> rows, string takenUtc, string body)
+    {
+        static long TakenAt(AzureLogRow r) => r.Micros + Delays[r.Micros / 1_000_000 % Delays.Length];
+        var taken = Micros(takenUtc);
+        var hub = HubOf(rows.Where(r => TakenAt(r) <= taken));
+        hub.AddBody("0", taken, body);
+        return HubOf(rows.Where(r => TakenAt(r) > taken), into: hub);
+    }
+
+    /// <summary>A record of the server that cannot be made a line, written at <paramref name="atUtc"/>.</summary>
+    private static string UnreadableRecord(string what, string atUtc)
+    {
+        var row = AzureRecords.FixtureRows("traffic")[0] with { Ticks = At(atUtc).Ticks };
+        switch (what)
+        {
+            case "no text":
+                return AzureRecords.Record(row with { Message = "" }, Id);
+            case "no properties":
+            case "no time":
+                var record = JsonNode.Parse(AzureRecords.Record(row, Id))!.AsObject();
+                record.Remove(what == "no time" ? "time" : "properties");
+                return record.ToJsonString();
+            default:
+                return "[1, 2]";
+        }
+    }
+
+    /// <summary>
+    /// 🔴 A record of the server that cannot be made a line counts in the count row's <c>unreadable</c> once, with its
+    ///    size in <c>log_bytes</c>, in the window of its time: not also in the windows around it, which read the hub
+    ///    from 1 minute 5 s before their start to 3 minutes 5 s past their end, nor again in a look-back. One with no
+    ///    time of its own, and an event that is not records, take the time the hub took the event.
+    /// </summary>
+    [Theory]
+    [InlineData("no text", "2026-01-15 15:32:40", "15:31:00")]
+    [InlineData("no properties", "2026-01-15 15:32:40", "15:31:00")]
+    [InlineData("no time", "2026-01-15 15:32:40", "15:32:00")]
+    [InlineData("not records", "2026-01-15 15:31:40", "15:31:00")]
+    public async Task An_unreadable_record_counts_once_in_the_window_of_its_time(string what, string takenUtc, string counted)
+    {
+        var rows = AzureRecords.FixtureRows("traffic");
+        var record = UnreadableRecord(what, "2026-01-15 15:31:02");
+        var body = what == "not records" ? record : "{\"records\": [" + record + "]}";
+        var source = new PgSource(Endpoint(), utcNow: () => Later, eventHub: HubWith(rows, takenUtc, body));
+        var plain = new PgSource(Endpoint(), utcNow: () => Later, eventHub: HubOf(rows));
+        long size = Encoding.UTF8.GetByteCount(record);
+        var added = new List<(string Window, long Unreadable, long LogBytes)>();
+        var lookBacks = new List<long>();
+
+        var windows = new[] { "15:30:00", "15:31:00", "15:32:00", "15:33:00", "15:34:00" };
+        foreach (var (from, to) in windows.Zip(windows.Skip(1)))
+        {
+            var expected = await WindowAsync(plain, from, to);
+            var all = await WindowAsync(source, from, to);
+
+            Assert.Equal(Shipped(expected), Shipped(all));
+            added.Add((from, Count(all, "unreadable") - Count(expected, "unreadable"), Count(all, "log_bytes") - Count(expected, "log_bytes")));
+            lookBacks.Add(Count(all, "look_backs"));
+        }
+
+        Assert.Equal(windows.SkipLast(1).Select(w => (w, w == counted ? 1L : 0L, w == counted ? size : 0L)), added);
+        // The first window looks back for a session's sign-in, and that read reaches the record again.
+        Assert.True(lookBacks[0] > 0);
+
+        static async Task<List<JsonElement>> WindowAsync(PgSource source, string from, string to) =>
+            await RowsAsync((await source.OpenAsync(Window("2026-01-15 " + from, "2026-01-15 " + to), CancellationToken.None))!);
+
+        static List<string> Shipped(List<JsonElement> rows) => rows.Where(r => S(r, "level") != "summary").Select(r => r.GetRawText()).ToList();
+
+        static long Count(List<JsonElement> rows, string name) =>
+            JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement.GetProperty(name).GetInt64();
+    }
+
+    /// <summary>
+    /// A record passed over is kept by where the hub holds it (its partition, its event, its place in the event): read
+    /// again, by a look-back or another stretch, it counts once. Two in one event are two.
+    /// </summary>
+    [Fact]
+    public async Task A_record_read_again_counts_once_and_each_record_of_an_event_counts()
+    {
+        var record = UnreadableRecord("no text", "2026-01-15 15:31:02");
+        var reader = Reader(HubWith(AzureRecords.FixtureRows("traffic"), "2026-01-15 15:32:40", "{\"records\": [" + record + ", " + record + "]}"));
+
+        await LinesAsync(reader, "2026-01-15 15:31:00", "2026-01-15 15:32:00");
+        await LinesAsync(reader, "2026-01-15 15:30:00", "2026-01-15 15:31:00");
+        await LinesAsync(reader, "2026-01-15 15:31:00", "2026-01-15 15:32:00");
+
+        Assert.Equal((2, 2L * Encoding.UTF8.GetByteCount(record)),
+            reader.Stats.PassedOverIn(Micros("2026-01-15 15:31:00"), Micros("2026-01-15 15:32:00")));
+        Assert.Equal((0, 0L), reader.Stats.PassedOverIn(Micros("2026-01-15 15:30:00"), Micros("2026-01-15 15:31:00")));
     }
 
     [Theory]

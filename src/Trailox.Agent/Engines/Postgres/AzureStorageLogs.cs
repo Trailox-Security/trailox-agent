@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -306,6 +305,16 @@ public sealed class ArmAzureStorageLogs : IAzureLogBlobs
 /// reads its part of a blob only: the offset where it begins is found by halving the blob on the times of its records,
 /// as for the download. 🔴 The lines written just before a server stops reach the blob only when it starts again, after
 /// the lines before them, in the blob of their own hour (measured: 20 hours late). They are still in order there.
+/// <para>
+/// 🔴 A RECORD THAT CANNOT BE MADE A LINE COUNTS ONCE, in the window of its time, as the parser counts a line it cannot
+///    read: the window before reads 5 s past its end, the window after begins a little before its start, and a
+///    look-back reads earlier records again, all with the same reader's stats. It is kept by its place in the blob
+///    (<see cref="AzureReadStats.PassedOver"/>). Its time is its own <c>time</c>, from its start when it is too long
+///    to read whole; else the time of the record before it in the blob; else the blob's hour. Every read that reaches it
+///    through the record before it gives it that time. One that reaches it without that record began inside the blob,
+///    where halving it landed: just before a record older than the read's window less 5 s, so the record it missed is
+///    older too, as is the blob's hour, and that read's window does not count it.
+/// </para>
 /// </remarks>
 public sealed class AzureStorageLogReader : IAzureLog
 {
@@ -313,11 +322,14 @@ public sealed class AzureStorageLogReader : IAzureLog
     public const int ProbeBytes = 64 << 10;
 
     /// <summary>
-    /// The longest record read: a longer one is passed over to its newline and counted unreadable, whichever server's it
-    /// is, never held whole (a blob is anyone's who can write to the container). Log Analytics leaves out a record past
-    /// about 64 KB, so this keeps far more than the other Azure source does.
+    /// The longest record read: a longer one is passed over to its newline, never held whole (a blob is anyone's who can
+    /// write to the container), and counted unreadable unless its start names another server or category. Log Analytics
+    /// leaves out a record past about 64 KB, so this keeps far more than the other Azure source does.
     /// </summary>
     public const int MaxRecordBytes = 16 << 20;
+
+    /// <summary>What is kept of a record passed over: its start, where Azure writes its <c>time</c>, <c>resourceId</c> and <c>category</c>.</summary>
+    private const int HeadBytes = 4 << 10;
 
     /// <summary>The most names one list returns: a month of hourly blobs is 744.</summary>
     private const int ListMax = 10_000;
@@ -351,6 +363,9 @@ public sealed class AzureStorageLogReader : IAzureLog
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _interval = TimeSpan.FromSeconds(1 / Math.Max(0.1, readsPerSecond));
         _delay = delay ?? Task.Delay;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(probeBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunkBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRecordBytes);
         _probeBytes = probeBytes;
         _chunkBytes = chunkBytes;
         _maxRecordBytes = maxRecordBytes;
@@ -411,9 +426,9 @@ public sealed class AzureStorageLogReader : IAzureLog
             foreach (var blob in blobs)
             {
                 var offset = blob.HourMicros < micros ? await OffsetOfAsync(blob, micros, ct) : 0;
-                await foreach (var (kind, row) in RecordsFromAsync(blob.Name, offset, _probeBytes, ct))
+                await foreach (var record in RecordsFromAsync(blob.Name, offset, _probeBytes, ct))
                 {
-                    if (kind == AzureDiagnosticRecord.Kind.Row && row!.Micros >= micros)
+                    if (record is { Kind: AzureDiagnosticRecord.Kind.Row, Row: { } row } && row.Micros >= micros)
                     {
                         return row.Micros;
                     }
@@ -455,20 +470,24 @@ public sealed class AzureStorageLogReader : IAzureLog
         {
             Stats.Read(blob.Name);
             var offset = blob.HourMicros < fromMicros - margin ? await OffsetOfAsync(blob, fromMicros - margin, ct) : 0;
-            await foreach (var (kind, row) in RecordsFromAsync(blob.Name, offset, _chunkBytes, ct))
+            long? before = null;
+            await foreach (var record in RecordsFromAsync(blob.Name, offset, _chunkBytes, ct))
             {
-                if (kind == AzureDiagnosticRecord.Kind.Unreadable)
+                if (record.Kind == AzureDiagnosticRecord.Kind.Unreadable)
                 {
-                    Stats.Unreadable++;
+                    // It counts in the window of its own time, else of the record before it, else (none before it read)
+                    // of the blob's hour: never in every window, or look-back, that reads it.
+                    Stats.PassedOver(blob.Name, record.Offset, record.AtMicros ?? before ?? blob.HourMicros, record.Size + 1);
                 }
-                else if (kind == AzureDiagnosticRecord.Kind.Row)
+                else if (record is { Kind: AzureDiagnosticRecord.Kind.Row, Row: { } row })
                 {
-                    yield return new PgFileLine(Lines, row!.Line());
+                    yield return new PgFileLine(Lines, row.Line());
                     if (row.Micros > last)
                     {
                         yield break;
                     }
                 }
+                before = record.AtMicros ?? before;
             }
         }
     }
@@ -545,83 +564,34 @@ public sealed class AzureStorageLogReader : IAzureLog
     }
 
     /// <summary>
-    /// The blob's records from <paramref name="offset"/>, in ranges of <paramref name="rangeBytes"/>; past 0, the first
-    /// (partial) line is left out. A record longer than a range is carried across ranges in one growing buffer, and only
-    /// each new range is searched for its newline, so a long record costs its length, not its length times its ranges.
-    /// One past <see cref="MaxRecordBytes"/> is dropped as it comes and counted unreadable.
+    /// A line of a blob, as a record: the server's made a row, or one the reader cannot read (unreadable, with the time
+    /// it has), or another's. Where it starts in the blob, and its size without its newline.
     /// </summary>
-    private async IAsyncEnumerable<(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row)> RecordsFromAsync(string name, long offset,
-        int rangeBytes, [EnumeratorCancellation] CancellationToken ct)
-    {
-        var carried = new ArrayBufferWriter<byte>();
-        var overlong = false;
-        var skip = offset > 0;
-        while (true)
-        {
-            var chunk = await ReadAsync(name, offset, rangeBytes, ct);
-            offset += chunk.Length;
-            var start = 0;
-            for (var nl = Array.IndexOf(chunk, (byte)'\n'); nl >= 0; nl = Array.IndexOf(chunk, (byte)'\n', start))
-            {
-                var tail = chunk.AsMemory(start, nl - start);
-                start = nl + 1;
-                if (skip)
-                {
-                    skip = false;
-                }
-                else if (overlong || carried.WrittenCount + tail.Length > _maxRecordBytes)
-                {
-                    yield return (AzureDiagnosticRecord.Kind.Unreadable, null);
-                }
-                else if (carried.WrittenCount + tail.Length > 0)
-                {
-                    yield return Record(carried, tail);
-                }
-                carried.ResetWrittenCount();
-                overlong = false;
-            }
-            var rest = chunk.AsMemory(start);
-            if (skip || overlong)
-            {
-                // The partial first line, or a record past the longest kept: nothing of it is kept.
-            }
-            else if (carried.WrittenCount + rest.Length > _maxRecordBytes)
-            {
-                overlong = true;
-                carried.ResetWrittenCount();
-            }
-            else
-            {
-                carried.Write(rest.Span);
-            }
-            if (chunk.Length < rangeBytes)
-            {
-                // The end of the blob. Every append ends in a newline (measured), so what is left is a record cut off
-                // where a list or read stopped, or nothing.
-                if (overlong)
-                {
-                    yield return (AzureDiagnosticRecord.Kind.Unreadable, null);
-                }
-                else if (carried.WrittenCount > 0 && !skip)
-                {
-                    yield return Record(carried, ReadOnlyMemory<byte>.Empty);
-                }
-                yield break;
-            }
-        }
-    }
+    private readonly record struct BlobRecord(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row, long? AtMicros, long Offset, long Size);
 
-    /// <summary>The record that is what was carried and then <paramref name="tail"/>; read before the buffer is used again.</summary>
-    private (AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row) Record(ArrayBufferWriter<byte> carried, ReadOnlyMemory<byte> tail)
+    /// <summary>
+    /// The blob's records from <paramref name="offset"/>, in ranges of <paramref name="rangeBytes"/> (<see cref="RangedLines"/>);
+    /// past 0, the first (partial) line is left out, and so is an empty line. One past <see cref="MaxRecordBytes"/> is
+    /// passed over as it comes and is unreadable, or another's when its start says so (<see cref="AzureDiagnosticRecord.Head"/>).
+    /// </summary>
+    private async IAsyncEnumerable<BlobRecord> RecordsFromAsync(string name, long offset, int rangeBytes,
+        [EnumeratorCancellation] CancellationToken ct)
     {
-        var whole = tail;
-        if (carried.WrittenCount > 0)
+        await foreach (var line in RangedLines.ReadAsync((o, n, c) => ReadAsync(name, o, n, c), offset, rangeBytes, _maxRecordBytes, HeadBytes, ct))
         {
-            carried.Write(tail.Span);
-            whole = carried.WrittenMemory;
+            if (line.Size == 0)
+            {
+                continue;
+            }
+            AzureLogRow? row = null;
+            var kind = line.Overlong ? AzureDiagnosticRecord.Kind.Unreadable : AzureDiagnosticRecord.Read(line.Bytes, _resourceId, out row);
+            long? at = row?.Micros;
+            if (kind == AzureDiagnosticRecord.Kind.Unreadable)
+            {
+                kind = AzureDiagnosticRecord.Head(line.Bytes.Span, _resourceId, out at);
+            }
+            yield return new BlobRecord(kind, row, at, line.Offset, line.Size);
         }
-        var kind = AzureDiagnosticRecord.Read(whole, _resourceId, out var row);
-        return (kind, row);
     }
 
     private async Task<byte[]> ReadAsync(string name, long offset, int count, CancellationToken ct)

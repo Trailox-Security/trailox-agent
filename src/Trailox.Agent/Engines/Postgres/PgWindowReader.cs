@@ -513,9 +513,9 @@ public sealed class PgWindowReader
         }
         _files += azure.Stats.Files;
         _bytes += azure.Stats.Bytes;
-        var overlong = azure.Stats.OverlongIn(_start, _end);
-        _malformed += azure.Stats.Unreadable + overlong.Lines;
-        _logBytes += overlong.Bytes;
+        var passedOver = azure.Stats.PassedOverIn(_start, _end);
+        _malformed += passedOver.Lines;
+        _logBytes += passedOver.Bytes;
     }
 
     /// <summary>Reads the window from an RDS instance through the RDS API (stderr only).</summary>

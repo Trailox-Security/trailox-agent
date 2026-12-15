@@ -944,7 +944,10 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   3 times. Queries carry `Prefer: wait=600`, are paced to 2 a second for the agent, and give `bytes` (the answers'
   size) and no `files`. A window that ended within the hour fails with `not_yet_published` until a row stamped 5
   minutes past its end has arrived: rows arrive 120 to 347 s after they are written, in batches that can come after
-  a newer one, at worst 176 s behind the newest row already there (6,480 rows over 5.5 hours, measured).
+  a newer one, at worst 176 s behind the newest row already there (6,480 rows over 5.5 hours, measured). A row
+  with no `Message` is no record: it counts once in `unreadable`, in the window of its `TimeGenerated`, and adds
+  nothing to `log_bytes`. The window before it, which reads on to its first line past its end, the window after it,
+  which reads from a second before its start, and a look-back that reads it again do not count it.
 - `azure_storage` (from 1.30.0), Azure Database for PostgreSQL flexible server: the blobs a diagnostic setting writes
   to a storage account (category `PostgreSQLLogs`), through the account's blob service, as the same Azure identity as
   `azure_files`, with a token for `https://storage.azure.com`. A server's blobs are one append blob an hour, named
@@ -963,9 +966,12 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   (a 403 `AuthorizationFailure`). Each line of a blob is one JSON record, `{"time": ..., "resourceId": ...,
   "category": ..., "properties": {"message": ..., ...}}`. A record whose `resourceId` is not the server's (compared
   without case), or whose `category` is not `PostgreSQLLogs`, is left alone; one of the server's with no `time`, no
-  `properties` or no `message` counts in `unreadable`. A line longer than 16 MB is never held: it is passed over to
-  its newline and counts in `unreadable`, whichever server's it is (Log Analytics leaves out a record past about
-  64 KB). Each record is made the download's line as a Log Analytics row
+  `properties` or no `message`, and a line that is not a record, count in `unreadable`. A line longer than 16 MB is
+  never held: it is passed over to its newline and counts so too, unless its first 4 KB name another server or
+  category (Log Analytics leaves out a record past about 64 KB). Each counts once, with its size in the blob in
+  `log_bytes`, in the window of its time: its own `time` (from its start, for one passed over), else the time of the
+  record before it in the blob, else the blob's hour. The window before, which reads 5 s past its end, and a
+  look-back that reads it again do not count it. Each record is made the download's line as a Log Analytics row
   is: its `properties.message` as JSON string content, then `detail`, `detail_log`, `context` and `statement` as
   `","detail": "...` and so on (measured: the same 5 hours read from the blobs and from Log Analytics held the same
   5,976 records). A record is filed in the blob of its own hour, by its own time to the millisecond. Records come in
@@ -1005,8 +1011,11 @@ token (a managed identity's can be kept for up to 24 hours), so the probe may wa
   identity. Each event is `{"records": [...]}` (measured: about one event a minute, each with the minute before in the
   order written, 15 to 41 records, 16 to 43 KB, one resource each). A
   record is read as a storage account's line (above): another resource's, or another category's, is left alone, and one
-  of the server's with no `time`, no `properties` or no `message` counts in `unreadable`; an event that is not
-  `{"records": [...]}` counts in `unreadable` once. The hub took each record 67 to 128 s after it was written (691
+  of the server's with no `time`, no `properties` or no `message` counts in `unreadable`, as does an event that is
+  not `{"records": [...]}`. Each counts once, with its size in the event (an event's own size, for one that is not
+  records) in `log_bytes`, in the window of its time: its own `time`, else the time the hub took the event. The
+  windows around it, which read the hub before and after their own time, and a look-back that reads it again do not
+  count it. The hub took each record 67 to 128 s after it was written (691
   records in 36 events over 50 minutes, two partitions, measured), and spreads one server's events over its
   partitions, so the partitions are read together and merged: a record is given once every partition has gone more
   than 3 minutes past it, as no record that old can still come (records of one millisecond in the order the hub took

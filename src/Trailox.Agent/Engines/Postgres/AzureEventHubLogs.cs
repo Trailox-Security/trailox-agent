@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -485,12 +487,16 @@ public sealed class AzureEventHubLogReader : IAzureLog
                 }
                 var (partition, events) = heads[first];
                 var e = events.Current;
-                var index = 0;
-                foreach (var (kind, row) in RecordsOf(e))
+                var records = RecordsOf(e);
+                for (var index = 0; index < records.Count; index++)
                 {
+                    var (kind, row, atMicros, bytes) = records[index];
                     if (kind == AzureDiagnosticRecord.Kind.Unreadable)
                     {
-                        Stats.Unreadable++;
+                        // Kept by where the hub holds it, so a look-back or the next window reading it again adds nothing.
+                        // With no time of its own it takes the hub's for its event: every read of the event gives the same.
+                        var where = partition + "/" + e.Sequence.ToString(CultureInfo.InvariantCulture);
+                        Stats.PassedOver(where, index, atMicros ?? e.EnqueuedMicros, bytes);
                         continue;
                     }
                     if (kind != AzureDiagnosticRecord.Kind.Row || row!.Micros < keepFrom)
@@ -503,7 +509,7 @@ public sealed class AzureEventHubLogReader : IAzureLog
                             + $"minutes after it was written (written {Utc(row.Micros)}, taken {Utc(e.EnqueuedMicros)}): the window is not "
                             + "read in part");
                     }
-                    var item = new Held(row.Micros, e.EnqueuedMicros, partition, e.Sequence, index++, Encoding.UTF8.GetBytes(row.Line()));
+                    var item = new Held(row.Micros, e.EnqueuedMicros, partition, e.Sequence, index, Encoding.UTF8.GetBytes(row.Line()));
                     if (row.Micros > stopAt)
                     {
                         // Only the first record after the stretch is given, and it ends the read: the rest need no room.
@@ -590,7 +596,7 @@ public sealed class AzureEventHubLogReader : IAzureLog
     }
 
     private static string Utc(long micros) =>
-        DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
+        DateTime.UnixEpoch.AddTicks(micros * 10).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC";
 
     /// <summary>A line held to be put in order, as UTF-8, with where the hub holds its record.</summary>
     private readonly record struct Held(long Micros, long Enqueued, string Partition, long Sequence, int Index, byte[] Line);
@@ -653,30 +659,38 @@ public sealed class AzureEventHubLogReader : IAzureLog
     }
 
     /// <summary>
-    /// The records of one event, each as the server's row, another resource's record, or the server's with nothing to
-    /// read. An event that is not <c>{"records": [...]}</c> counts as unreadable once, whoever sent it.
+    /// One record of an event: the server's row, another resource's record, or the server's with nothing to read, with
+    /// its own time when it has one and its size in the event.
     /// </summary>
-    private List<(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row)> RecordsOf(AzureHubEvent e)
+    private readonly record struct HubRecord(AzureDiagnosticRecord.Kind Kind, AzureLogRow? Row, long? AtMicros = null, long Bytes = 0);
+
+    /// <summary>
+    /// The records of one event, in order. An event that is not <c>{"records": [...]}</c> is one unreadable record of its
+    /// own size, whoever sent it.
+    /// </summary>
+    private List<HubRecord> RecordsOf(AzureHubEvent e)
     {
-        var records = new List<(AzureDiagnosticRecord.Kind, AzureLogRow?)>();
+        var records = new List<HubRecord>();
         try
         {
             using var doc = JsonDocument.Parse(e.Body);
             if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("records", out var list)
                 || list.ValueKind != JsonValueKind.Array)
             {
-                records.Add((AzureDiagnosticRecord.Kind.Unreadable, null));
+                records.Add(new HubRecord(AzureDiagnosticRecord.Kind.Unreadable, null, Bytes: e.Body.Length));
                 return records;
             }
             foreach (var record in list.EnumerateArray())
             {
                 var kind = AzureDiagnosticRecord.Read(record, _resourceId, out var row);
-                records.Add((kind, row));
+                records.Add(kind == AzureDiagnosticRecord.Kind.Unreadable
+                    ? new HubRecord(kind, null, AzureDiagnosticRecord.Micros(record), JsonMarshal.GetRawUtf8Value(record).Length)
+                    : new HubRecord(kind, row));
             }
         }
         catch (JsonException)
         {
-            records.Add((AzureDiagnosticRecord.Kind.Unreadable, null));
+            records.Add(new HubRecord(AzureDiagnosticRecord.Kind.Unreadable, null, Bytes: e.Body.Length));
         }
         return records;
     }
