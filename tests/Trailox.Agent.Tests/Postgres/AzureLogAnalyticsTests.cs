@@ -396,6 +396,48 @@ public class AzureLogAnalyticsTests
         Assert.Equal(1, counts.GetProperty("unreadable").GetInt32());
     }
 
+    /// <summary>
+    /// 🔴 A row with no message counts in the count row's <c>unreadable</c> once, in the window of its time: not also in
+    ///    the window before, which reads on to its first line past its end, nor in the window after, which reads from a
+    ///    second before its start, nor again in a look-back. Two such rows are two, though of one millisecond. A row
+    ///    with no message has no text: it adds nothing to <c>log_bytes</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("2026-01-15T15:34:00.000Z", 1)]   // the window before reads it, before its first line past its end
+    [InlineData("2026-01-15T15:34:59.500Z", 1)]   // the window after reads it, a second before its start
+    [InlineData("2026-01-15T15:34:30.000Z", 2)]
+    public async Task A_row_with_no_message_counts_once_in_the_window_of_its_time(string at, int rowsAdded)
+    {
+        var rows = FixtureRows("traffic");
+        var empty = Enumerable.Range(1, rowsAdded).Select(i => rows[0] with
+        {
+            Ticks = ArmLogAnalyticsQuery.Ticks(at), ItemId = $"ffffff{i:x2}-0000-1000-8000-000000000000", Message = "",
+        });
+        var source = new PgSource(Endpoint(), utcNow: () => Later, logAnalytics: new FakeLogs(rows.Concat(empty)));
+        var plain = new PgSource(Endpoint(), utcNow: () => Later, logAnalytics: new FakeLogs(rows));
+        var added = new List<(string Window, long Unreadable, long LogBytes)>();
+
+        var windows = new[] { "15:33:00", "15:34:00", "15:35:00", "15:36:00" };
+        foreach (var (from, to) in windows.Zip(windows.Skip(1)))
+        {
+            var expected = await WindowAsync(plain, from, to);
+            var all = await WindowAsync(source, from, to);
+
+            Assert.Equal(Shipped(expected), Shipped(all));
+            added.Add((from, Count(all, "unreadable") - Count(expected, "unreadable"), Count(all, "log_bytes") - Count(expected, "log_bytes")));
+        }
+
+        Assert.Equal(new[] { ("15:33:00", 0L, 0L), ("15:34:00", (long)rowsAdded, 0L), ("15:35:00", 0L, 0L) }, added);
+
+        static async Task<List<JsonElement>> WindowAsync(PgSource source, string from, string to) =>
+            await RowsAsync((await source.OpenAsync(Window("2026-01-15 " + from, "2026-01-15 " + to), CancellationToken.None))!);
+
+        static List<string> Shipped(List<JsonElement> rows) => rows.Where(r => S(r, "level") != "summary").Select(r => r.GetRawText()).ToList();
+
+        static long Count(List<JsonElement> rows, string name) =>
+            JsonDocument.Parse(S(rows.Single(r => S(r, "level") == "summary"), "message")).RootElement.GetProperty(name).GetInt64();
+    }
+
     /// <summary>🔴 A page that ends inside one millisecond goes on after the last row's id, not its time: none lost, none twice.</summary>
     [Fact]
     public async Task A_page_that_ends_inside_one_millisecond_goes_on_by_id()

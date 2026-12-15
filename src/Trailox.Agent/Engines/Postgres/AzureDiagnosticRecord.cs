@@ -121,6 +121,10 @@ public static class AzureDiagnosticRecord
         return Kind.Unreadable;
     }
 
+    /// <summary>A record's own <c>time</c>, in microseconds: null when it is no object, or has no time that reads.</summary>
+    public static long? Micros(JsonElement record) =>
+        record.ValueKind == JsonValueKind.Object && Ticks(Str(record, "time")) is { } ticks ? (ticks - DateTime.UnixEpoch.Ticks) / 10 : null;
+
     /// <summary>A record's <c>time</c> as 100 ns ticks; null for none.</summary>
     private static long? Ticks(string? time) =>
         time != null && DateTimeOffset.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at)

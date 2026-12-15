@@ -245,7 +245,7 @@ public sealed class ArmAzureLogFiles : IAzureLogFiles
 public sealed class AzureReadStats
 {
     private readonly HashSet<string> _files = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string File, long Offset), (long? At, long Bytes)> _passedOver = new();
+    private readonly Dictionary<(string Where, long Position), (long? At, long Bytes)> _passedOver = new();
 
     /// <summary>The files read, each once however often a look-back went back to it.</summary>
     public int Files => _files.Count;
@@ -256,20 +256,17 @@ public sealed class AzureReadStats
     public long Bytes { get; internal set; }
     public int Reads { get; internal set; }
 
-    /// <summary>Rows the source could not make a line of (a Log Analytics row with no message); counted as unreadable.</summary>
-    public int Unreadable { get; internal set; }
-
     /// <summary>
-    /// A line or record passed over, never made a line: longer than the longest kept, or (a storage account's) one the
-    /// reader cannot read. Where it starts in its file or blob, the time it counts at, and its size.
+    /// A line, record or row passed over, never made a line: longer than the longest kept, or one the reader cannot
+    /// read. Where the source holds it (a file or blob and the offset it starts at; an event hub's partition and event,
+    /// and its place in the event; a Log Analytics row's id and time), the time it counts at, and its size.
     /// </summary>
-    internal void PassedOver(string file, long offset, long? atMicros, long bytes) => _passedOver.TryAdd((file, offset), (atMicros, bytes));
+    internal void PassedOver(string where, long position, long? atMicros, long bytes) => _passedOver.TryAdd((where, position), (atMicros, bytes));
 
     /// <summary>
-    /// The lines and records passed over (<see cref="AzureLogReader.MaxLineBytes"/>, <see cref="AzureStorageLogReader"/>)
-    /// whose time is in the window, or that have none, and their size: each once, however often a look-back or the
-    /// stop margin read it again. They count as unreadable in the window of their time, as the parser counts a line it
-    /// cannot read, and in its <c>log_bytes</c>.
+    /// The lines, records and rows passed over whose time is in the window, or that have none, and their size: each once,
+    /// however often a look-back or the stop margin read it again. They count as unreadable in the window of their time,
+    /// as the parser counts a line it cannot read, and in its <c>log_bytes</c>.
     /// </summary>
     public (int Lines, long Bytes) PassedOverIn(long fromMicros, long toMicros)
     {

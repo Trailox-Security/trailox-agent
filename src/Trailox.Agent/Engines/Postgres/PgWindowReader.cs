@@ -514,7 +514,7 @@ public sealed class PgWindowReader
         _files += azure.Stats.Files;
         _bytes += azure.Stats.Bytes;
         var passedOver = azure.Stats.PassedOverIn(_start, _end);
-        _malformed += azure.Stats.Unreadable + passedOver.Lines;
+        _malformed += passedOver.Lines;
         _logBytes += passedOver.Bytes;
     }
 
